@@ -434,11 +434,11 @@ export function polygonCentroid(poly: Point[]): Point {
 export function detectRoomsFromWalls(walls: FloorWall[], existingRooms: FloorRoom[]): FloorRoom[] {
   if (walls.length < 3) return existingRooms.filter((r) => !r.autoDetected);
 
-  // Snap vertices within 0.12m tolerance
+  // Snap vertices within 0.16m tolerance
   const vertices: Point[] = [];
   const getVertexId = (x: number, y: number): number => {
     for (let i = 0; i < vertices.length; i++) {
-      if (Math.hypot(vertices[i].x - x, vertices[i].y - y) < 0.15) {
+      if (Math.hypot(vertices[i].x - x, vertices[i].y - y) < 0.16) {
         return i;
       }
     }
@@ -446,34 +446,87 @@ export function detectRoomsFromWalls(walls: FloorWall[], existingRooms: FloorRoo
     return vertices.length - 1;
   };
 
-  // Build adjacency graph (also split walls at T-junctions where another wall endpoint sits on the segment)
+  // Helper: proper segment-segment intersection (X-junctions)
+  const segmentIntersection = (
+    a: FloorWall,
+    b: FloorWall
+  ): { x: number; y: number; ta: number; tb: number } | null => {
+    const rX = a.x2 - a.x1;
+    const rY = a.y2 - a.y1;
+    const sX = b.x2 - b.x1;
+    const sY = b.y2 - b.y1;
+    const denom = rX * sY - rY * sX;
+    if (Math.abs(denom) < 1e-6) return null; // parallel / collinear
+    const qpX = b.x1 - a.x1;
+    const qpY = b.y1 - a.y1;
+    const ta = (qpX * sY - qpY * sX) / denom;
+    const tb = (qpX * rY - qpY * rX) / denom;
+    if (ta >= -0.02 && ta <= 1.02 && tb >= -0.02 && tb <= 1.02) {
+      const clampedTa = Math.max(0, Math.min(1, ta));
+      return {
+        x: a.x1 + clampedTa * rX,
+        y: a.y1 + clampedTa * rY,
+        ta: clampedTa,
+        tb: Math.max(0, Math.min(1, tb)),
+      };
+    }
+    return null;
+  };
+
+  // Build planarized adjacency graph: split walls at both T-junctions and X-intersections
+  const edgeSet = new Set<string>();
   const edges: Array<[number, number]> = [];
   for (const w of walls) {
+    const wLen = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+    if (wLen < 0.12) continue;
+
     const ptsOnWall: Array<{ t: number; id: number }> = [
       { t: 0, id: getVertexId(w.x1, w.y1) },
       { t: 1, id: getVertexId(w.x2, w.y2) },
     ];
+
     for (const other of walls) {
       if (other.id === w.id) continue;
+
+      // 1. T-junctions: another wall's endpoint sitting along this wall (meter-based clearance)
       for (const ep of [
         { x: other.x1, y: other.y1 },
         { x: other.x2, y: other.y2 },
       ]) {
         const proj = projectPointToWall(ep.x, ep.y, w);
-        if (proj.dist < 0.14 && proj.ratio > 0.05 && proj.ratio < 0.95) {
-          ptsOnWall.push({ t: proj.ratio, id: getVertexId(ep.x, ep.y) });
+        const distFromStart = proj.ratio * wLen;
+        const distFromEnd = (1 - proj.ratio) * wLen;
+        if (proj.dist < 0.2 && distFromStart > 0.14 && distFromEnd > 0.14) {
+          ptsOnWall.push({ t: proj.ratio, id: getVertexId(proj.x, proj.y) });
+        }
+      }
+
+      // 2. X-intersections: two walls crossing each other
+      const inter = segmentIntersection(w, other);
+      if (inter) {
+        const distFromStart = inter.ta * wLen;
+        const distFromEnd = (1 - inter.ta) * wLen;
+        if (distFromStart > 0.14 && distFromEnd > 0.14) {
+          ptsOnWall.push({ t: inter.ta, id: getVertexId(inter.x, inter.y) });
         }
       }
     }
+
     ptsOnWall.sort((a, b) => a.t - b.t);
     for (let i = 0; i < ptsOnWall.length - 1; i++) {
-      if (ptsOnWall[i].id !== ptsOnWall[i + 1].id) {
-        edges.push([ptsOnWall[i].id, ptsOnWall[i + 1].id]);
+      const u = ptsOnWall[i].id;
+      const v = ptsOnWall[i + 1].id;
+      if (u !== v) {
+        const key = u < v ? `${u}_${v}` : `${v}_${u}`;
+        if (!edgeSet.has(key)) {
+          edgeSet.add(key);
+          edges.push([u, v]);
+        }
       }
     }
   }
 
-  // Planar face traversal using half-edges
+  // Build adjacency list
   const adj = new Map<number, number[]>();
   const addNeighbor = (u: number, v: number) => {
     const list = adj.get(u) ?? [];
@@ -483,6 +536,26 @@ export function detectRoomsFromWalls(walls: FloorWall[], existingRooms: FloorRoo
   for (const [u, v] of edges) {
     addNeighbor(u, v);
     addNeighbor(v, u);
+  }
+
+  // Iteratively prune dangling degree-1 vertices (stub walls / peninsulas / closet wings)
+  // so dead-end walls inside a room never abort face traversal for the enclosing room!
+  let pruned = true;
+  while (pruned) {
+    pruned = false;
+    for (const [u, neighbors] of Array.from(adj.entries())) {
+      if (neighbors.length <= 1) {
+        for (const nb of neighbors) {
+          const nbList = adj.get(nb);
+          if (nbList) {
+            const nextList = nbList.filter((x) => x !== u);
+            adj.set(nb, nextList);
+          }
+        }
+        adj.delete(u);
+        pruned = true;
+      }
+    }
   }
 
   // Sort neighbors counter-clockwise around each vertex
@@ -506,7 +579,7 @@ export function detectRoomsFromWalls(walls: FloorWall[], existingRooms: FloorRoo
       let currU = u;
       let currV = v;
       let steps = 0;
-      while (steps < 30) {
+      while (steps < 80) {
         const hKey = `${currU}->${currV}`;
         if (visitedHalfEdges.has(hKey)) break;
         visitedHalfEdges.add(hKey);
@@ -528,7 +601,7 @@ export function detectRoomsFromWalls(walls: FloorWall[], existingRooms: FloorRoo
             signed += poly[i].x * poly[j].y - poly[j].x * poly[i].y;
           }
           const area = Math.abs(signed) / 2;
-          if (signed > 0 && area >= 1.0 && area <= 800 && poly.length >= 3) {
+          if (signed > 0 && area >= 0.45 && area <= 800 && poly.length >= 3) {
             detectedPolys.push(poly);
           }
           break;

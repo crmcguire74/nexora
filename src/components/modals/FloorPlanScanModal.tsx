@@ -56,6 +56,19 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 const MAX_FILES = 6;
 const MAX_FILE_BYTES = 12 * 1024 * 1024; // 12 MB per file
+const MAX_IMAGE_DIMENSION = 2048;
+
+function resolveFloorPlanMime(file: File): string {
+  const raw = (file.type || '').trim().toLowerCase();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_MIME_TYPES.has(raw)) return raw;
+  const lowerName = file.name.toLowerCase();
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+  if (lowerName.endsWith('.pdf')) return 'application/pdf';
+  return raw;
+}
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -72,6 +85,66 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onerror = () => reject(new Error(`Failed to read "${file.name}"`));
     reader.readAsDataURL(file);
   });
+}
+
+/**
+ * Resize oversized raster floor plan images (e.g. >2048px or >2MB) into crisp,
+ * compact payloads so uploads stay fast and never hit proxy size/timeout limits.
+ */
+async function prepareFileForScan(
+  file: File,
+  mimeType: string
+): Promise<{ mimeType: string; dataBase64: string }> {
+  if (!mimeType.startsWith('image/')) {
+    return { mimeType, dataBase64: await readFileAsBase64(file) };
+  }
+
+  // Only compress if the image is large or high-res
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = objectUrl;
+      });
+
+      const longest = Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+      if (longest === 0 || (longest <= MAX_IMAGE_DIMENSION && file.size <= 1.8 * 1024 * 1024)) {
+        return { mimeType, dataBase64: await readFileAsBase64(file) };
+      }
+
+      const scale = Math.min(1, MAX_IMAGE_DIMENSION / longest);
+      const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
+      const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return { mimeType, dataBase64: await readFileAsBase64(file) };
+      }
+      // White background prevents transparent PNG line-art from turning black in JPEG
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      const outMime = 'image/jpeg';
+      const dataUrl = canvas.toDataURL(outMime, 0.9);
+      const base64 = dataUrl.includes(',') ? dataUrl.split(',').pop() || '' : dataUrl;
+      if (base64) {
+        return { mimeType: outMime, dataBase64: base64 };
+      }
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    // Fallback to raw file base64 if canvas resize isn't possible
+  }
+
+  return { mimeType, dataBase64: await readFileAsBase64(file) };
 }
 
 function formatBytes(bytes: number): string {
@@ -177,12 +250,14 @@ export const FloorPlanScanModal: React.FC<FloorPlanScanModalProps> = ({
   onApplyScanned,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const bodyScrollRef = useRef<HTMLDivElement>(null);
   const [uploads, setUploads] = useState<UploadedPlanFile[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [importMode, setImportMode] = useState<'replace' | 'append'>('replace');
   const [approxWidthInput, setApproxWidthInput] = useState('');
   const [notesInput, setNotesInput] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [scanStage, setScanStage] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [scannedPayload, setScannedPayload] = useState<ScannedFloorPlanPayload | null>(null);
   const [previewLevels, setPreviewLevels] = useState<FloorLevel[]>([]);
@@ -209,7 +284,7 @@ export const FloorPlanScanModal: React.FC<FloorPlanScanModalProps> = ({
         setError(`You can upload up to ${MAX_FILES} floor plan files at once.`);
         break;
       }
-      const mime = (file.type || '').toLowerCase();
+      const mime = resolveFloorPlanMime(file);
       if (!ALLOWED_MIME_TYPES.has(mime)) {
         setError(
           `"${file.name}" is not a supported floor plan format. Please upload PNG, JPG, WEBP, or PDF files.`
@@ -269,16 +344,22 @@ export const FloorPlanScanModal: React.FC<FloorPlanScanModalProps> = ({
       return;
     }
     setScanning(true);
+    setScanStage('Preparing floor plan file(s)...');
     setError(null);
     try {
       const encodedFiles = await Promise.all(
-        uploads.map(async (u) => ({
-          name: u.name,
-          mimeType: u.mimeType,
-          dataBase64: await readFileAsBase64(u.file),
-          levelHint: u.levelHint.trim() || undefined,
-        }))
+        uploads.map(async (u) => {
+          const prepared = await prepareFileForScan(u.file, u.mimeType);
+          return {
+            name: u.name,
+            mimeType: prepared.mimeType,
+            dataBase64: prepared.dataBase64,
+            levelHint: u.levelHint.trim() || undefined,
+          };
+        })
       );
+
+      setScanStage('Analyzing walls, rooms, doors, windows, and building stories...');
 
       const parsedWidth = Number(approxWidthInput);
       const approxWidthMeters =
@@ -297,24 +378,48 @@ export const FloorPlanScanModal: React.FC<FloorPlanScanModalProps> = ({
         }),
       });
 
-      const data = (await resp.json()) as ScannedFloorPlanPayload & { error?: string };
+      const rawText = await resp.text();
+      let data: (ScannedFloorPlanPayload & { error?: string }) | null = null;
+      try {
+        data = JSON.parse(rawText) as ScannedFloorPlanPayload & { error?: string };
+      } catch {
+        data = null;
+      }
+
       if (!resp.ok) {
-        throw new Error(data?.error || `Scan request failed (HTTP ${resp.status})`);
+        const fallbackMsg =
+          resp.status === 413
+            ? 'The uploaded floor plan file is too large. Please try a smaller image or PDF.'
+            : resp.status === 503
+            ? 'The AI scanner is temporarily busy due to high demand. Please click "Scan & Digitize" to try again.'
+            : resp.status === 504
+            ? 'Scanning took too long and timed out. Try scanning one floor plan image at a time.'
+            : `Scan request failed (HTTP ${resp.status}). Please try again.`;
+        throw new Error(data?.error || fallbackMsg);
+      }
+
+      if (!data) {
+        throw new Error('Received an unexpected empty response from the scanner. Please try again.');
       }
 
       const builtLevels = buildLevelsFromScannedPayload(data, defaultWallHeight);
       if (builtLevels.length === 0 || builtLevels.every((l) => l.walls.length === 0)) {
+        const summaryHint = data.summary ? ` (${data.summary})` : '';
         throw new Error(
-          'No architectural walls were detected in the uploaded file(s). Try a clearer top-down floor plan drawing or PDF.'
+          `No architectural walls were detected in the uploaded file(s)${summaryHint}. Try a clearer top-down floor plan drawing or PDF.`
         );
       }
 
       setScannedPayload(data);
       setPreviewLevels(builtLevels);
+      requestAnimationFrame(() => {
+        bodyScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to scan floor plan');
     } finally {
       setScanning(false);
+      setScanStage('');
     }
   };
 
@@ -375,8 +480,36 @@ export const FloorPlanScanModal: React.FC<FloorPlanScanModalProps> = ({
           </button>
         </div>
 
+        {/* Pinned Error Banner (always visible without scrolling) */}
+        {error && (
+          <div
+            role="alert"
+            className="shrink-0 mx-5 mt-3.5 flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 text-xs text-rose-700 dark:text-rose-200"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+            <span className="flex-1 leading-relaxed">{error}</span>
+            {uploads.length > 0 && !scanning && !scannedPayload && (
+              <button
+                type="button"
+                onClick={() => void handleScan()}
+                className="shrink-0 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition-colors"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="shrink-0 p-0.5 rounded text-rose-500 hover:text-rose-700 dark:hover:text-rose-200"
+              aria-label="Dismiss error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div ref={bodyScrollRef} className="flex-1 overflow-y-auto p-5 space-y-5">
           {!scannedPayload ? (
             <>
               {/* Drop Zone */}
@@ -671,20 +804,13 @@ export const FloorPlanScanModal: React.FC<FloorPlanScanModalProps> = ({
               </div>
             </div>
           )}
-
-          {error && (
-            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900/70 text-xs text-rose-700 dark:text-rose-300">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </div>
-          )}
         </div>
 
         {/* Footer */}
         <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3.5 bg-slate-50/90 dark:bg-[#080D16] border-t border-slate-200 dark:border-slate-800">
           <div className="text-[11px] text-slate-500 dark:text-slate-400">
             {scanning
-              ? 'Analyzing walls, rooms, doors, windows, and building stories...'
+              ? scanStage || 'Analyzing walls, rooms, doors, windows, and building stories...'
               : scannedPayload
               ? 'All scanned walls, rooms, and fixtures remain 100% editable in 2D & 3D.'
               : 'Tip: Higher-resolution top-down plans yield the cleanest room loops.'}

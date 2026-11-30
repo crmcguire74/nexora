@@ -657,6 +657,40 @@ function normalizeScannedLevel(
     });
   });
 
+  // Snap near-touching wall endpoints onto nearby wall segments (closes tiny 0.1–0.28m AI gaps at T-junctions)
+  for (let i = 0; i < walls.length; i++) {
+    const w = walls[i];
+    const snapEnd = (ex: number, ey: number): { x: number; y: number } => {
+      let bestDist = 0.28;
+      let bestPt = { x: ex, y: ey };
+      for (let j = 0; j < walls.length; j++) {
+        if (i === j) continue;
+        const other = walls[j];
+        const dx = other.x2 - other.x1;
+        const dy = other.y2 - other.y1;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq < 1e-4) continue;
+        const t = Math.max(0, Math.min(1, ((ex - other.x1) * dx + (ey - other.y1) * dy) / lenSq));
+        const px = other.x1 + t * dx;
+        const py = other.y1 + t * dy;
+        const d = Math.hypot(ex - px, ey - py);
+        if (d > 0.005 && d < bestDist) {
+          bestDist = d;
+          bestPt = { x: Number(px.toFixed(2)), y: Number(py.toFixed(2)) };
+        }
+      }
+      return bestPt;
+    };
+    const s1 = snapEnd(w.x1, w.y1);
+    const s2 = snapEnd(w.x2, w.y2);
+    if (Math.hypot(s2.x - s1.x, s2.y - s1.y) >= 0.25) {
+      w.x1 = s1.x;
+      w.y1 = s1.y;
+      w.x2 = s2.x;
+      w.y2 = s2.y;
+    }
+  }
+
   // Normalize origin so min coordinate starts cleanly at (1, 1) if shifted far away
   let shiftX = 0;
   let shiftY = 0;
@@ -756,7 +790,7 @@ function normalizeScannedLevel(
       for (let i = 0; i < rawRooms.length; i++) {
         if (usedRoomLabels.has(i)) continue;
         const rx = clampNumber(rawRooms[i].centerX, -40, 120, 0) + shiftX;
-        const ry = clampNumber(rawRooms[i].centerY, -40, 120, 0);
+        const ry = clampNumber(rawRooms[i].centerY, -40, 120, 0) + shiftY;
         const d = Math.hypot(c.x - rx, c.y - ry);
         if (d < bestDist) {
           bestDist = d;
