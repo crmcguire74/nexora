@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  FloorComponentTemplate,
   FloorFurniture,
   FloorOpening,
   FloorWall,
@@ -247,6 +248,103 @@ export function buildFloorAsset3D(
     maxAnisotropy: options.maxAnisotropy,
     isSoftwareGl: options.isSoftwareGl,
   });
+
+  // Custom parametric multi-part furniture (user-authored or edited custom components)
+  if (item.customParts && item.customParts.length > 0) {
+    for (const part of item.customParts) {
+      const pw = Math.max(0.012, part.rw * W);
+      const ph = Math.max(0.012, part.rh * H);
+      const pd = Math.max(0.012, part.rd * D);
+      const px = part.rx * W;
+      const py = part.ry * H + ph / 2;
+      const pz = part.rz * D;
+
+      const partTexId: SurfaceTextureId = part.texture ?? textureId;
+      const partHex = part.color ?? primaryHex;
+      const tileM = SURFACE_TEXTURE_MAP[partTexId]?.tileMeters ?? 1.2;
+
+      const mat =
+        !part.color && !part.texture
+          ? primaryMat
+          : createSurfaceMaterial({
+              textureId: partTexId,
+              color: partHex,
+              repeatX: Math.max(1, pw / tileM),
+              repeatY: Math.max(1, Math.max(ph, pd) / tileM),
+              maxAnisotropy: options.maxAnisotropy,
+              isSoftwareGl: options.isSoftwareGl,
+            });
+
+      if (part.shape === 'polygon' && part.points && part.points.length >= 3) {
+        const shape = new THREE.Shape();
+        part.points.forEach((pt, idx) => {
+          const sx = pt.x * W;
+          const sy = -pt.z * D;
+          if (idx === 0) shape.moveTo(sx, sy);
+          else shape.lineTo(sx, sy);
+        });
+        shape.closePath();
+
+        const useBevel = part.bevel !== false && ph >= 0.03;
+        const bevelSize = useBevel ? Math.min(0.014, Math.min(W, D) * 0.018) : 0;
+        const bevelThick = useBevel ? Math.min(0.012, ph * 0.14) : 0;
+        const extrudeDepth = Math.max(0.008, ph - bevelThick * 2);
+
+        const geo = new THREE.ExtrudeGeometry(shape, {
+          depth: extrudeDepth,
+          bevelEnabled: useBevel,
+          bevelThickness: bevelThick,
+          bevelSize,
+          bevelSegments: 2,
+          curveSegments: 16,
+        });
+        // Rotate so 2D shape (x, -z) maps to floor (x, z) and extrude depth goes upward (+Y)
+        geo.rotateX(-Math.PI / 2);
+
+        // ExtrudeGeometry uses world-meter UVs, so scale repeats by 1 / tileMeters
+        const polyMat = createSurfaceMaterial({
+          textureId: partTexId,
+          color: partHex,
+          repeatX: 1 / tileM,
+          repeatY: 1 / tileM,
+          maxAnisotropy: options.maxAnisotropy,
+          isSoftwareGl: options.isSoftwareGl,
+        });
+
+        const mesh = new THREE.Mesh(geo, polyMat);
+        mesh.position.set(px, part.ry * H + bevelThick, pz);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        group.add(mesh);
+      } else if (part.shape === 'cylinder') {
+        const radius = Math.max(0.008, Math.min(pw, pd) / 2);
+        const mesh = addCyl(group, radius, radius, ph, px, py, pz, mat, 20);
+        if (Math.abs(pw - pd) > 0.02) {
+          mesh.scale.set(pw / (radius * 2), 1, pd / (radius * 2));
+        }
+      } else if (part.shape === 'sphere') {
+        const radius = Math.max(0.01, Math.min(pw, ph, pd) / 2);
+        const mesh = addSphere(group, radius, px, py, pz, mat, 16);
+        mesh.scale.set(pw / (radius * 2), ph / (radius * 2), pd / (radius * 2));
+      } else {
+        addBox(group, pw, ph, pd, px, py, pz, mat);
+      }
+    }
+
+    if (options.selected) {
+      group.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh && mesh.material) {
+          const mat = mesh.material as THREE.MeshStandardMaterial;
+          if (mat.emissive) {
+            mat.emissive = new THREE.Color('#0D9488');
+            mat.emissiveIntensity = 0.25;
+          }
+        }
+      });
+    }
+    return group;
+  }
 
   const darkWoodMat = createSurfaceMaterial({
     textureId: 'walnut',
@@ -1112,12 +1210,21 @@ export function buildWallWithOpenings3D(
     if (isWindow) {
       // Bottom sill
       addBox(opGroup, opW + 0.08, 0.06, frameD + 0.05, 0, 0.03, 0, trimMat);
-      // Center mullion if wide
-      if (opW > 1.2) {
-        addBox(opGroup, 0.04, opH - frameT * 2, 0.06, 0, opH / 2, 0, frameMat);
+      // Parametric vertical & horizontal mullions (user customizable)
+      const cols = Math.max(1, Math.min(6, op.mullionsX ?? (opW > 1.2 ? 2 : 1)));
+      const rows = Math.max(1, Math.min(4, op.mullionsY ?? 1));
+      const innerW = Math.max(0.05, opW - frameT * 2);
+      const innerH = Math.max(0.05, opH - frameT * 2);
+      for (let c = 1; c < cols; c++) {
+        const mx = -innerW / 2 + (innerW * c) / cols;
+        addBox(opGroup, 0.036, innerH, 0.055, mx, opH / 2, 0, frameMat);
+      }
+      for (let r = 1; r < rows; r++) {
+        const my = frameT + (innerH * r) / rows;
+        addBox(opGroup, innerW, 0.036, 0.055, 0, my, 0, frameMat);
       }
       // Glass pane
-      addBox(opGroup, opW - frameT * 2, opH - frameT * 2, 0.02, 0, opH / 2, 0, glassMat, false);
+      addBox(opGroup, innerW, innerH, 0.02, 0, opH / 2, 0, glassMat, false);
     } else if (op.kind === 'sliding-door') {
       const panelW = (opW - frameT * 2) * 0.54;
       addBox(opGroup, panelW, opH - frameT, 0.04, -opW * 0.2, (opH - frameT) / 2, 0.025, glassMat, false);
@@ -1235,33 +1342,135 @@ function ensureThumbRenderer() {
 }
 
 /**
+ * Builds an architectural cutaway wall section hosting a custom window or door
+ * so users get a crisp 3D preview & studio thumbnail for opening components.
+ */
+export function buildFloorOpeningPreview3D(
+  source: FloorOpening | FloorComponentTemplate,
+  options: Asset3DBuildOptions = {}
+): THREE.Group {
+  const isTpl = 'kind' in source && (source.kind === 'opening' || source.kind === 'furniture');
+  const openingKind: FloorOpening['kind'] = isTpl
+    ? ((source as FloorComponentTemplate).openingKind ?? 'window')
+    : (source as FloorOpening).kind;
+
+  const width = Math.max(0.4, source.width);
+  const height = Math.max(
+    0.35,
+    source.height ?? (openingKind === 'window' ? 1.35 : 2.12)
+  );
+  const sillHeight =
+    openingKind === 'window'
+      ? Math.max(0.1, source.sillHeight ?? 0.9)
+      : 0;
+  const wallLength = Math.max(width + 0.85, 1.8);
+  const wallHeight = Math.max(sillHeight + height + 0.45, 2.65);
+
+  const mockWall: FloorWall = {
+    id: 'preview-wall',
+    x1: -wallLength / 2,
+    y1: 0,
+    x2: wallLength / 2,
+    y2: 0,
+    thickness: 0.18,
+    height: wallHeight,
+    kind: 'exterior',
+    color: '#E7E9EE',
+    texture: 'plaster',
+  };
+
+  const mockOpening: FloorOpening = {
+    id: 'preview-opening',
+    wallId: 'preview-wall',
+    kind: openingKind,
+    offsetRatio: 0.5,
+    width,
+    height,
+    sillHeight,
+    swing: source.swing ?? 'left',
+    swingInward: source.swingInward ?? true,
+    color: source.color,
+    texture: source.texture,
+    mullionsX: source.mullionsX,
+    mullionsY: source.mullionsY,
+  };
+
+  return buildWallWithOpenings3D(mockWall, [mockOpening], {
+    defaultWallHeight: wallHeight,
+    cutaway: false,
+    maxAnisotropy: options.maxAnisotropy,
+    isSoftwareGl: options.isSoftwareGl,
+  });
+}
+
+function getThumbCacheKey(item: LibraryItem): string {
+  if (!item.customFloorTemplate) return item.id;
+  const t = item.customFloorTemplate;
+  return `${item.id}:${t.kind}:${t.openingKind ?? ''}:${t.width.toFixed(2)}:${t.depth.toFixed(2)}:${t.height.toFixed(2)}:${t.sillHeight ?? 0}:${t.color}:${t.texture}:${t.mullionsX ?? 1}:${t.mullionsY ?? 1}:${JSON.stringify(t.parts ?? [])}`;
+}
+
+/**
  * Renders a crisp isometric 3D studio thumbnail of any Floor Plan LibraryItem
  * using the exact same procedural 3D model builder used in the live 3D viewport.
  */
 export function renderLibraryItem3DThumbnail(item: LibraryItem): string {
-  const cached = thumbnailCache.get(item.id);
+  const cacheKey = getThumbCacheKey(item);
+  const cached = thumbnailCache.get(cacheKey);
   if (cached) return cached;
 
   try {
     const { renderer, scene, camera } = ensureThumbRenderer();
-    const metrics = getDefaultAsset3DMetrics(item.type);
-    const mockFurniture: FloorFurniture = {
-      id: item.id,
-      type: item.type,
-      label: item.label,
-      x: 0,
-      y: 0,
-      width: item.realWidthM ?? 1.4,
-      depth: item.realDepthM ?? 0.9,
-      height: metrics.height,
-      elevation: 0,
-      rotation: 0,
-      color: item.fill,
-      texture: metrics.defaultTexture,
-      layerId: 'preview',
-    };
+    let model: THREE.Group;
 
-    const model = buildFloorAsset3D(mockFurniture, { isSoftwareGl: true });
+    if (item.customFloorTemplate?.kind === 'opening') {
+      model = buildFloorOpeningPreview3D(item.customFloorTemplate, {
+        isSoftwareGl: true,
+      });
+    } else if (
+      item.floorItemKind === 'door' ||
+      item.floorItemKind === 'double-door' ||
+      item.floorItemKind === 'sliding-door' ||
+      item.floorItemKind === 'window'
+    ) {
+      model = buildFloorOpeningPreview3D(
+        {
+          id: item.id,
+          wallId: 'preview-wall',
+          kind: item.floorItemKind,
+          offsetRatio: 0.5,
+          width: item.realWidthM ?? (item.floorItemKind === 'window' ? 1.5 : 0.9),
+          height: item.floorItemKind === 'window' ? 1.35 : 2.12,
+          sillHeight: item.floorItemKind === 'window' ? 0.9 : 0,
+          swing: 'left',
+          swingInward: true,
+          color: item.floorItemKind === 'window' ? '#F8FAFC' : '#B98A5D',
+          texture: item.floorItemKind === 'window' ? 'solid' : 'hardwood',
+        },
+        { isSoftwareGl: true }
+      );
+    } else {
+      const tpl = item.customFloorTemplate;
+      const metrics = getDefaultAsset3DMetrics(item.type);
+      const mockFurniture: FloorFurniture = {
+        id: item.id,
+        type: item.type,
+        label: item.label,
+        x: 0,
+        y: 0,
+        width: tpl?.width ?? item.realWidthM ?? 1.4,
+        depth: tpl?.depth ?? item.realDepthM ?? 0.9,
+        height: tpl?.height ?? metrics.height,
+        elevation: 0,
+        rotation: 0,
+        color: tpl?.color ?? item.fill,
+        texture: tpl?.texture ?? metrics.defaultTexture,
+        layerId: 'preview',
+        customShape2d: tpl?.shape2d,
+        customParts: tpl?.parts,
+      };
+      model = buildFloorAsset3D(mockFurniture, { isSoftwareGl: true });
+    }
+
     scene.add(model);
 
     // Auto-frame bounding sphere in isometric 3/4 view
@@ -1287,7 +1496,7 @@ export function renderLibraryItem3DThumbnail(item: LibraryItem): string {
     scene.remove(model);
     disposeObject3D(model);
 
-    thumbnailCache.set(item.id, dataUrl);
+    thumbnailCache.set(cacheKey, dataUrl);
     return dataUrl;
   } catch {
     return '';

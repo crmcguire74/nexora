@@ -234,6 +234,53 @@ export interface FloorWall {
   texture?: SurfaceTextureId; // procedural PBR material finish
 }
 
+export type CustomFloorShape2D = 'rect' | 'rounded' | 'circle' | 'l-shape' | 'custom';
+
+export interface CustomFloorPart {
+  id: string;
+  name: string;
+  shape: 'box' | 'cylinder' | 'sphere' | 'polygon';
+  /** Normalized center X within [-0.5, 0.5] of parent width */
+  rx: number;
+  /** Normalized bottom Y within [0, 1] of parent height */
+  ry: number;
+  /** Normalized center Z within [-0.5, 0.5] of parent depth */
+  rz: number;
+  /** Normalized size fractions (0.02 .. 1) of parent width, height, depth */
+  rw: number;
+  rh: number;
+  rd: number;
+  /** Custom drawn 2D polygon vertices in normalized coordinates [-0.5, 0.5] relative to (width, depth) */
+  points?: Array<{ x: number; z: number }>;
+  /** Subtle chamfer/bevel on extruded polygon 3D geometry (defaults to true) */
+  bevel?: boolean;
+  /** Optional per-part hex tint; inherits parent color when omitted */
+  color?: string;
+  /** Optional per-part PBR texture; inherits parent texture when omitted */
+  texture?: SurfaceTextureId;
+}
+
+export interface FloorComponentTemplate {
+  kind: 'furniture' | 'opening';
+  category: string;
+  label: string;
+  width: number; // meters
+  depth: number; // meters
+  height: number; // meters
+  elevation?: number; // meters off ground
+  color: string;
+  texture: SurfaceTextureId;
+  shape2d?: CustomFloorShape2D;
+  parts?: CustomFloorPart[];
+  // Opening-specific parameters when kind === 'opening'
+  openingKind?: FloorOpening['kind'];
+  sillHeight?: number;
+  swing?: 'left' | 'right';
+  swingInward?: boolean;
+  mullionsX?: number; // vertical window divisions (1 = single pane, 2 = 2 panes, etc.)
+  mullionsY?: number; // horizontal window divisions (1 = single row, 2 = transom, etc.)
+}
+
 export interface FloorOpening {
   id: string;
   wallId: string;
@@ -246,6 +293,10 @@ export interface FloorOpening {
   sillHeight?: number; // meters above floor for windows (~0.9m)
   color?: string;
   texture?: SurfaceTextureId;
+  label?: string;
+  customComponentId?: string;
+  mullionsX?: number;
+  mullionsY?: number;
 }
 
 export interface FloorRoom {
@@ -286,6 +337,21 @@ export interface FloorFurniture {
   texture?: SurfaceTextureId;
   layerId: string;
   locked?: boolean;
+  customComponentId?: string;
+  customShape2d?: CustomFloorShape2D;
+  customParts?: CustomFloorPart[];
+}
+
+export interface FloorLevel {
+  id: string;
+  name: string;
+  order: number; // 0 = lowest story (e.g. Basement or Level 1), ascending upwards
+  elevation: number; // cumulative vertical offset in meters from ground (0)
+  wallHeight: number; // floor-to-ceiling height in meters for this story
+  walls: FloorWall[];
+  openings: FloorOpening[];
+  rooms: FloorRoom[];
+  furniture: FloorFurniture[];
 }
 
 export interface FloorPlanData {
@@ -299,10 +365,16 @@ export interface FloorPlanData {
   wallHeight?: number; // default wall height in meters (2.75)
   lightingPreset?: FloorLightingPreset;
   wallVisibility?: FloorWallVisibility;
+  /** Active level geometry (always kept in sync with activeLevelId in levels[]) */
   walls: FloorWall[];
   openings: FloorOpening[];
   rooms: FloorRoom[];
   furniture: FloorFurniture[];
+  /** Multi-level structure support (backward-compatible optional fields) */
+  levels?: FloorLevel[];
+  activeLevelId?: string;
+  view3dScope?: 'active' | 'all';
+  showLevelUnderlay?: boolean;
 }
 
 // ==========================================
@@ -355,7 +427,8 @@ export interface CustomComponent {
   id: string;
   name: string;
   diagramType: DiagramType;
-  objectTemplate: Omit<DiagramObject, 'id' | 'x' | 'y' | 'zIndex'>;
+  objectTemplate?: Omit<DiagramObject, 'id' | 'x' | 'y' | 'zIndex'>;
+  floorTemplate?: FloorComponentTemplate;
   createdAt: string;
 }
 

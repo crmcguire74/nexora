@@ -12,6 +12,7 @@ import {
   Palette,
   RefreshCw,
   RotateCw,
+  SlidersHorizontal,
   Trash2,
   Type,
   Unlock,
@@ -60,6 +61,8 @@ interface FloatingToolbarProps {
   onFlipDoorSwing: () => void;
   onRotateFurniture: () => void;
   onApplyFloorSurface?: (patch: { color?: string; texture?: SurfaceTextureId }) => void;
+  onCustomizeFloorItem?: () => void;
+  onSaveFloorComponent?: () => void;
 }
 
 export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
@@ -85,6 +88,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
   onFlipDoorSwing,
   onRotateFurniture,
   onApplyFloorSurface,
+  onCustomizeFloorItem,
+  onSaveFloorComponent,
 }) => {
   const [showColors, setShowColors] = useState(false);
   const [showReplace, setShowReplace] = useState(false);
@@ -519,6 +524,42 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           </button>
         </Tooltip>
       )}
+      {hasFloor &&
+        singleFloorItem &&
+        (singleFloorItem.kind === 'furniture' || singleFloorItem.kind === 'opening') &&
+        onCustomizeFloorItem && (
+          <Tooltip
+            label="Customize 2D & 3D"
+            description="Open the Component Studio to edit parts, mullions, dimensions, texture & color"
+          >
+            <button
+              type="button"
+              onClick={onCustomizeFloorItem}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+              <span>Edit 2D/3D</span>
+            </button>
+          </Tooltip>
+        )}
+      {hasFloor &&
+        singleFloorItem &&
+        (singleFloorItem.kind === 'furniture' || singleFloorItem.kind === 'opening') &&
+        onSaveFloorComponent && (
+          <Tooltip
+            label="Save Reusable Component"
+            description="Save this customized object or opening to your local component library"
+          >
+            <button
+              type="button"
+              onClick={onSaveFloorComponent}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/50 whitespace-nowrap"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              <span>Save Component</span>
+            </button>
+          </Tooltip>
+        )}
 
       {/* Delete action */}
       <div className="w-px h-4 bg-slate-200 dark:bg-slate-700 mx-0.5" />

@@ -44,7 +44,11 @@ function getAiClient(): GoogleGenAI {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  const defaultJsonParser = express.json({ limit: '4mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/ai/scan-floorplan') return next();
+    return defaultJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', aiAvailable: Boolean(process.env.GEMINI_API_KEY) });
@@ -233,6 +237,254 @@ async function startServer() {
       res.status(500).json({ error: message });
     }
   });
+
+  const ALLOWED_FLOORPLAN_MIME_TYPES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'application/pdf',
+  ]);
+  const MAX_SCAN_FILES = 6;
+  const MAX_FILE_BASE64_CHARS = 16 * 1024 * 1024; // ~12MB decoded per file
+
+  app.post(
+    '/api/ai/scan-floorplan',
+    express.json({ limit: '25mb' }),
+    async (req, res) => {
+      try {
+        const { files, preferredUnit, approxWidthMeters, hints } = req.body as {
+          files?: Array<{
+            name?: string;
+            mimeType?: string;
+            dataBase64?: string;
+            levelHint?: string;
+          }>;
+          preferredUnit?: string;
+          approxWidthMeters?: number;
+          hints?: string;
+        };
+
+        if (!Array.isArray(files) || files.length === 0) {
+          return res
+            .status(400)
+            .json({ error: 'Please upload at least one floor plan image or PDF file.' });
+        }
+        if (files.length > MAX_SCAN_FILES) {
+          return res.status(400).json({
+            error: `You can scan up to ${MAX_SCAN_FILES} floor plan files at once.`,
+          });
+        }
+
+        const mediaParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+        const fileManifest: string[] = [];
+
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const mimeType = typeof f?.mimeType === 'string' ? f.mimeType.trim().toLowerCase() : '';
+          if (!ALLOWED_FLOORPLAN_MIME_TYPES.has(mimeType)) {
+            return res.status(400).json({
+              error: `Unsupported file type "${mimeType || 'unknown'}". Upload PNG, JPG, WEBP, or PDF floor plans.`,
+            });
+          }
+
+          const rawData = typeof f?.dataBase64 === 'string' ? f.dataBase64.trim() : '';
+          if (!rawData || rawData.length > MAX_FILE_BASE64_CHARS) {
+            return res.status(400).json({
+              error: `File #${i + 1} is empty or exceeds the 12 MB per-file limit.`,
+            });
+          }
+
+          // Strip optional data URI prefix if present and validate base64 characters
+          const cleanBase64 = rawData.includes(',') ? rawData.split(',').pop() || '' : rawData;
+          if (!cleanBase64 || !/^[A-Za-z0-9+/=\s]+$/.test(cleanBase64)) {
+            return res.status(400).json({
+              error: `File #${i + 1} contains invalid base64 payload data.`,
+            });
+          }
+
+          const safeName =
+            typeof f?.name === 'string' ? f.name.replace(/[^\w.\-\s()]/g, '').slice(0, 80) : `plan_${i + 1}`;
+          const safeHint =
+            typeof f?.levelHint === 'string' ? f.levelHint.trim().slice(0, 80) : '';
+          fileManifest.push(
+            `File ${i + 1}: "${safeName}" (${mimeType})${safeHint ? ` — user label hint: "${safeHint}"` : ''}`
+          );
+          mediaParts.push({
+            inlineData: {
+              mimeType,
+              data: cleanBase64,
+            },
+          });
+        }
+
+        const safeApproxWidth =
+          typeof approxWidthMeters === 'number' &&
+          Number.isFinite(approxWidthMeters) &&
+          approxWidthMeters >= 2 &&
+          approxWidthMeters <= 120
+            ? approxWidthMeters
+            : null;
+        const safeHints = typeof hints === 'string' ? hints.trim().slice(0, 400) : '';
+        const safeUnit =
+          typeof preferredUnit === 'string' &&
+          ['ft-in', 'ft', 'm', 'cm', 'mm'].includes(preferredUnit)
+            ? preferredUnit
+            : 'ft-in';
+
+        const ai = getAiClient();
+        const promptLines = [
+          'Digitize the uploaded architectural floor plan(s) into structured 2D/3D vector geometry in meters.',
+          `Uploaded files (${files.length}):`,
+          ...fileManifest,
+          safeApproxWidth
+            ? `User scale hint: total exterior footprint width is approximately ${safeApproxWidth.toFixed(1)} meters.`
+            : 'Read printed room dimensions or scale bars on the drawing when visible; otherwise infer realistic residential/commercial proportions in meters (e.g., standard interior door ~0.9m, bedroom ~3.5x3.5m, car garage ~6x6m).',
+          safeHints ? `Additional user notes: ${safeHints}` : '',
+          `Preferred display unit context: ${safeUnit}.`,
+          'IMPORTANT MULTI-LEVEL RULES:',
+          '- If a single image or PDF shows multiple stories (e.g., "Basement", "First Floor / Ground Floor", "Second Floor / Upper Level", "Attic") side-by-side or on separate pages, extract EACH story as its own entry in `levels`, ordered from lowest story (`order: 0`) to highest story.',
+          '- If multiple files were uploaded (one per level), extract each into its corresponding level in `levels` ordered bottom-to-top.',
+          '- Align all levels to the SAME building footprint origin (starting near x=1.0, y=1.0 in meters) so upper stories stack accurately above lower stories in 3D!',
+          'IMPORTANT GEOMETRY RULES:',
+          '- Express ALL coordinates (`x1, y1, x2, y2`, `centerX, centerY`, `x, y`, `width`, `depth`) in METERS with top-left origin (x increases right, y increases downward).',
+          '- Make walls connect cleanly at shared corner coordinates (closed loops!) so rooms auto-detect reliably. Use `kind: "exterior"` (thickness ~0.24) for outer perimeter walls and `kind: "interior"` (thickness ~0.14) for inner partitions.',
+          '- Attach every door and window to the 0-based `wallIndex` of the wall it belongs to in that level, with `offsetRatio` between 0.1 and 0.9.',
+          '- For `rooms`, provide each detected room name, roomType, floorMaterial (one of: hardwood, walnut, parquet, carpet, tile, terrazzo, concrete, marble, stone, slate), and an interior point (`centerX, centerY`) inside that room.',
+          '- For `furniture`, include clearly visible fixtures & furniture (especially `stairs`, `spiral-stairs`, `elevator`, `kitchen-counter`, `kitchen-island`, `stove`, `fridge`, `dining-table`, `sofa`, `sectional-sofa`, `armchair`, `coffee-table`, `tv-console`, `king-bed`, `bed`, `twin-bed`, `wardrobe`, `bathtub`, `shower`, `toilet`, `vanity`, `washer-dryer`, `desk`, `conference-table`, `car-sedan`, `fireplace`).',
+        ].filter(Boolean);
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            ...mediaParts,
+            {
+              text: promptLines.join('\n'),
+            },
+          ],
+          config: {
+            systemInstruction:
+              'You are a precision architectural CAD digitizer. Analyze floor plan drawings, blueprints, sketches, or multi-page architectural PDFs and output exact, closed-polygon wall graphs, snapped door/window openings, labeled rooms, and key fixtures in meters. Every room must be enclosed by connected walls sharing exact corner coordinates so planar room detection succeeds.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                summary: { type: Type.STRING },
+                detectedUnit: {
+                  type: Type.STRING,
+                  enum: ['ft-in', 'ft', 'm', 'cm', 'mm'],
+                },
+                levels: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      name: { type: Type.STRING },
+                      order: { type: Type.INTEGER },
+                      wallHeight: { type: Type.NUMBER },
+                      walls: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            x1: { type: Type.NUMBER },
+                            y1: { type: Type.NUMBER },
+                            x2: { type: Type.NUMBER },
+                            y2: { type: Type.NUMBER },
+                            kind: {
+                              type: Type.STRING,
+                              enum: ['exterior', 'interior'],
+                            },
+                            thickness: { type: Type.NUMBER },
+                          },
+                          required: ['x1', 'y1', 'x2', 'y2', 'kind'],
+                        },
+                      },
+                      openings: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            wallIndex: { type: Type.INTEGER },
+                            kind: {
+                              type: Type.STRING,
+                              enum: ['door', 'double-door', 'sliding-door', 'window'],
+                            },
+                            offsetRatio: { type: Type.NUMBER },
+                            width: { type: Type.NUMBER },
+                            swing: {
+                              type: Type.STRING,
+                              enum: ['left', 'right'],
+                            },
+                            swingInward: { type: Type.BOOLEAN },
+                          },
+                          required: ['wallIndex', 'kind', 'offsetRatio', 'width'],
+                        },
+                      },
+                      rooms: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            name: { type: Type.STRING },
+                            roomType: { type: Type.STRING },
+                            floorMaterial: {
+                              type: Type.STRING,
+                              enum: [
+                                'hardwood',
+                                'walnut',
+                                'parquet',
+                                'carpet',
+                                'tile',
+                                'terrazzo',
+                                'concrete',
+                                'marble',
+                                'stone',
+                                'slate',
+                              ],
+                            },
+                            centerX: { type: Type.NUMBER },
+                            centerY: { type: Type.NUMBER },
+                          },
+                          required: ['name', 'centerX', 'centerY'],
+                        },
+                      },
+                      furniture: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            type: { type: Type.STRING },
+                            label: { type: Type.STRING },
+                            x: { type: Type.NUMBER },
+                            y: { type: Type.NUMBER },
+                            width: { type: Type.NUMBER },
+                            depth: { type: Type.NUMBER },
+                            rotation: { type: Type.NUMBER },
+                          },
+                          required: ['type', 'x', 'y'],
+                        },
+                      },
+                    },
+                    required: ['name', 'order', 'walls'],
+                  },
+                },
+              },
+              required: ['title', 'levels'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse((response.text ?? '{}').trim());
+        return res.json(parsed);
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to scan floor plan image';
+        console.error('Floor plan scan error:', err);
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   const httpServer = http.createServer(app);
   let viteServer: { close: () => Promise<void> } | null = null;

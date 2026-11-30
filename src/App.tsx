@@ -293,6 +293,10 @@ export default function App() {
           onDuplicateDiagram={handleDuplicateDiagram}
           onDeleteDiagram={handleDeleteDiagram}
           onToggleStarDiagram={handleToggleStar}
+          onSaveCustomComponent={async (comp) => {
+            await diagramRepo.saveCustomComponent(comp);
+            await refreshLists();
+          }}
           onDeleteCustomComponent={async (id) => {
             await diagramRepo.deleteCustomComponent(id);
             await refreshLists();

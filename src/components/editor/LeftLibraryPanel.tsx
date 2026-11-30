@@ -7,6 +7,8 @@ import {
   EyeOff,
   Layers,
   Lock,
+  Pencil,
+  Plus,
   Search,
   Shapes,
   Star,
@@ -15,6 +17,8 @@ import {
 } from 'lucide-react';
 import { CustomComponent, DiagramDocument } from '../../types/diagram';
 import { getLibraryForType, LibraryItem } from '../../engine/libraries';
+import { floorComponentToLibraryItem } from '../../engine/customFloorComponents';
+import { formatLength } from '../../engine/geometry';
 import { LibraryItemMiniIcon, SequenceRoleMiniIcon } from '../icons/ShapeIcons';
 import { LibraryItem3DThumb } from './Asset3DPreview';
 
@@ -37,6 +41,8 @@ interface LeftLibraryPanelProps {
   onSelectSequenceParticipant?: (id: string) => void;
   onSelectSequenceMessage?: (id: string) => void;
   onSelectFloorItem?: (item: { kind: 'room' | 'furniture' | 'wall'; id: string }) => void;
+  onOpenCustomFloorBuilder?: () => void;
+  onEditCustomFloorComponent?: (comp: CustomComponent) => void;
   selectedIds: string[];
 }
 
@@ -59,6 +65,8 @@ export const LeftLibraryPanel: React.FC<LeftLibraryPanelProps> = ({
   onSelectSequenceParticipant,
   onSelectSequenceMessage,
   onSelectFloorItem,
+  onOpenCustomFloorBuilder,
+  onEditCustomFloorComponent,
   selectedIds,
 }) => {
   const [tab, setTab] = useState<'library' | 'outline'>('library');
@@ -112,10 +120,18 @@ export const LeftLibraryPanel: React.FC<LeftLibraryPanelProps> = ({
     [items, recentIds]
   );
 
-  const matchingCustom = useMemo(
-    () => customComponents.filter((c) => c.diagramType === doc.type),
-    [customComponents, doc.type]
-  );
+  const matchingCustom = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return customComponents.filter((c) => {
+      if (c.diagramType !== doc.type) return false;
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        (c.floorTemplate?.category.toLowerCase().includes(q) ?? false) ||
+        (c.floorTemplate?.kind.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [customComponents, doc.type, query]);
 
   const toggleSection = (sec: string) =>
     setCollapsedSections((prev) => ({ ...prev, [sec]: !prev[sec] }));
@@ -280,6 +296,18 @@ export const LeftLibraryPanel: React.FC<LeftLibraryPanelProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
+            {/* Floorplan Custom Component Studio CTA */}
+            {doc.type === 'floorplan' && onOpenCustomFloorBuilder && (
+              <button
+                type="button"
+                onClick={onOpenCustomFloorBuilder}
+                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-700 text-white shadow-xs transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Create Custom Component</span>
+              </button>
+            )}
+
             {/* Favorites */}
             {!query && favoriteItems.length > 0 && (
               <div>
@@ -301,50 +329,167 @@ export const LeftLibraryPanel: React.FC<LeftLibraryPanelProps> = ({
             )}
 
             {/* Custom Reusable Components */}
-            {!query && matchingCustom.length > 0 && (
+            {matchingCustom.length > 0 && (
               <div>
-                <div className="px-1 text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400 mb-1.5">
-                  Saved Components
+                <div className="px-1 flex items-center justify-between text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400 mb-1.5">
+                  <span>Saved Components ({matchingCustom.length})</span>
+                  {doc.type === 'floorplan' && onOpenCustomFloorBuilder && (
+                    <button
+                      type="button"
+                      onClick={onOpenCustomFloorBuilder}
+                      className="text-[10px] font-semibold text-teal-600 dark:text-teal-400 hover:underline"
+                    >
+                      + New
+                    </button>
+                  )}
                 </div>
                 <div className="space-y-1">
-                  {matchingCustom.map((comp) => (
-                    <div
-                      key={comp.id}
-                      onClick={() => onAddCustomComponent(comp)}
-                      className="group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-transparent hover:border-teal-500/40 bg-slate-50/70 dark:bg-[#111928]/75 hover:bg-teal-50/50 dark:hover:bg-teal-950/35 cursor-pointer transition-all"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-7 h-7 shrink-0 flex items-center justify-center">
-                          <LibraryItemMiniIcon
-                            item={{
-                              id: comp.id,
-                              type: comp.objectTemplate.type,
-                              fill: comp.objectTemplate.style.fill,
-                              stroke: comp.objectTemplate.style.stroke,
-                              textColor: comp.objectTemplate.style.textColor,
-                              dashed: comp.objectTemplate.style.dashed,
-                            }}
-                            darkMode={darkMode}
-                            className="w-6 h-6"
-                          />
+                  {matchingCustom.map((comp) => {
+                    if (comp.floorTemplate) {
+                      const tpl = comp.floorTemplate;
+                      const libItem = floorComponentToLibraryItem(comp);
+                      const unit = doc.floorplan?.unit ?? 'ft-in';
+                      const dimLabel =
+                        tpl.kind === 'opening'
+                          ? `${formatLength(tpl.width, unit)} × ${formatLength(tpl.height, unit)}`
+                          : `${formatLength(tpl.width, unit)} × ${formatLength(tpl.depth, unit)}`;
+                      return (
+                        <div
+                          key={comp.id}
+                          draggable
+                          onDragStart={(e) => {
+                            isDraggingRef.current = true;
+                            e.dataTransfer.effectAllowed = 'copy';
+                            e.dataTransfer.setData('text/plain', libItem.id);
+                            onStartDragItem(libItem);
+                          }}
+                          onDragEnd={() => {
+                            isDraggingRef.current = false;
+                            lastDragEndRef.current = Date.now();
+                            onEndDragItem?.();
+                          }}
+                          onClick={() => {
+                            if (isDraggingRef.current || Date.now() - lastDragEndRef.current < 260) {
+                              return;
+                            }
+                            onAddCustomComponent(comp);
+                          }}
+                          className="group flex items-center justify-between gap-2 px-2 py-2 rounded-lg border border-teal-500/20 hover:border-teal-500/50 bg-teal-50/40 dark:bg-teal-950/20 hover:bg-teal-50/75 dark:hover:bg-teal-950/40 cursor-grab active:cursor-grabbing transition-all"
+                          title={`Drag onto 2D/3D canvas or click to insert ${comp.name}`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-9 h-9 shrink-0 flex items-center justify-center rounded-md bg-white dark:bg-[#0B1220] border border-slate-200/80 dark:border-slate-800 overflow-hidden">
+                              {assetView3D ? (
+                                <LibraryItem3DThumb item={libItem} className="w-8 h-8" />
+                              ) : tpl.parts && tpl.parts.some((pt) => pt.shape === 'polygon' && pt.points && pt.points.length >= 3) ? (
+                                <svg viewBox="-16 -16 32 32" className="w-7 h-7">
+                                  {tpl.parts.map((pt) =>
+                                    pt.shape === 'polygon' && pt.points && pt.points.length >= 3 ? (
+                                      <polygon
+                                        key={pt.id}
+                                        points={pt.points
+                                          .map((v) => `${((pt.rx + v.x) * 26).toFixed(1)},${((pt.rz + v.z) * 26).toFixed(1)}`)
+                                          .join(' ')}
+                                        fill={pt.color ?? tpl.color}
+                                        stroke={darkMode ? '#94A3B8' : '#475569'}
+                                        strokeWidth={1.2}
+                                        strokeLinejoin="round"
+                                      />
+                                    ) : null
+                                  )}
+                                </svg>
+                              ) : (
+                                <div
+                                  className="w-6 h-5 rounded-xs border border-slate-400/70"
+                                  style={{
+                                    backgroundColor: tpl.color,
+                                    borderRadius: tpl.shape2d === 'circle' ? '9999px' : '3px',
+                                  }}
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                {comp.name}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                                {tpl.kind === 'opening'
+                                  ? (tpl.openingKind ?? 'window').replace('-', ' ')
+                                  : tpl.category}{' '}
+                                · {dimLabel}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {onEditCustomFloorComponent && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onEditCustomFloorComponent(comp);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-teal-600 dark:hover:text-teal-400 p-1 rounded transition-opacity"
+                                title="Edit custom component"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteCustomComponent(comp.id);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 p-1 rounded transition-opacity"
+                              title="Delete custom component"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                        <span className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
-                          {comp.name}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteCustomComponent(comp.id);
-                        }}
-                        className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 p-0.5 transition-opacity"
-                        title="Delete custom component"
+                      );
+                    }
+
+                    if (!comp.objectTemplate) return null;
+                    return (
+                      <div
+                        key={comp.id}
+                        onClick={() => onAddCustomComponent(comp)}
+                        className="group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-transparent hover:border-teal-500/40 bg-slate-50/70 dark:bg-[#111928]/75 hover:bg-teal-50/50 dark:hover:bg-teal-950/35 cursor-pointer transition-all"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-7 h-7 shrink-0 flex items-center justify-center">
+                            <LibraryItemMiniIcon
+                              item={{
+                                id: comp.id,
+                                type: comp.objectTemplate.type,
+                                fill: comp.objectTemplate.style.fill,
+                                stroke: comp.objectTemplate.style.stroke,
+                                textColor: comp.objectTemplate.style.textColor,
+                                dashed: comp.objectTemplate.style.dashed,
+                              }}
+                              darkMode={darkMode}
+                              className="w-6 h-6"
+                            />
+                          </div>
+                          <span className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {comp.name}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteCustomComponent(comp.id);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 p-0.5 transition-opacity"
+                          title="Delete custom component"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

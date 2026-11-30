@@ -1,6 +1,7 @@
 import {
   DiagramObject,
   DiagramType,
+  FloorComponentTemplate,
   FloorFurniture,
   SequenceParticipantRole,
 } from '../types/diagram';
@@ -81,6 +82,8 @@ export interface LibraryItem {
   floorItemKind?: 'wall' | 'door' | 'double-door' | 'sliding-door' | 'window' | 'furniture' | 'room-rect';
   realWidthM?: number;
   realDepthM?: number;
+  customFloorTemplate?: FloorComponentTemplate;
+  customComponentId?: string;
 }
 
 export interface DiagramTypeMeta {

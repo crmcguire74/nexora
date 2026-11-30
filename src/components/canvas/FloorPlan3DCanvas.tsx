@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  Building2,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -16,15 +17,26 @@ import {
   PanelRight,
   Sun,
   Sunrise,
+  UnfoldVertical,
 } from 'lucide-react';
 import {
   DiagramDocument,
+  FloorLevel,
   FloorLightingPreset,
   FloorOpening,
   FloorWallVisibility,
   SurfaceTextureId,
 } from '../../types/diagram';
 import { createFurnitureFromLibraryItem, LibraryItem } from '../../engine/libraries';
+import {
+  ensureFloorLevels,
+  SLAB_THICKNESS_M,
+  switchFloorLevel,
+} from '../../engine/floorLevels';
+import {
+  createFloorFurnitureFromTemplate,
+  createFloorOpeningFromTemplate,
+} from '../../engine/customFloorComponents';
 import {
   clampOpeningRatioForWall,
   detectRoomsFromWalls,
@@ -81,34 +93,64 @@ function detectSoftwareGl(): boolean {
   }
 }
 
-function computePlanBounds(doc: DiagramDocument): {
+const EXPLODE_GAP_M = 1.35;
+
+function getLevelRenderY(
+  level: FloorLevel,
+  viewScope: 'active' | 'all',
+  exploded: boolean
+): number {
+  if (viewScope === 'active') return 0;
+  return level.elevation + (exploded ? level.order * EXPLODE_GAP_M : 0);
+}
+
+function computePlanBounds(
+  doc: DiagramDocument,
+  exploded = false
+): {
   cx: number;
+  cy: number;
   cz: number;
   span: number;
+  totalHeight: number;
 } {
-  const fp = doc.floorplan;
-  if (!fp) return { cx: 4, cz: 3, span: 10 };
+  const fpRaw = doc.floorplan;
+  if (!fpRaw) return { cx: 4, cy: 1, cz: 3, span: 10, totalHeight: 2.8 };
+  const fp = ensureFloorLevels(fpRaw);
+  const scope = fp.view3dScope ?? 'active';
+  const levelsToInclude =
+    scope === 'all'
+      ? fp.levels!
+      : fp.levels!.filter((l) => l.id === fp.activeLevelId);
+  const activeLevels = levelsToInclude.length > 0 ? levelsToInclude : fp.levels!;
+
   let minX = Infinity;
   let maxX = -Infinity;
   let minZ = Infinity;
   let maxZ = -Infinity;
-  for (const w of fp.walls) {
-    minX = Math.min(minX, w.x1, w.x2);
-    maxX = Math.max(maxX, w.x1, w.x2);
-    minZ = Math.min(minZ, w.y1, w.y2);
-    maxZ = Math.max(maxZ, w.y1, w.y2);
+  let maxY = 2.75;
+
+  for (const lvl of activeLevels) {
+    const baseY = getLevelRenderY(lvl, scope, exploded);
+    maxY = Math.max(maxY, baseY + lvl.wallHeight);
+    for (const w of lvl.walls) {
+      minX = Math.min(minX, w.x1, w.x2);
+      maxX = Math.max(maxX, w.x1, w.x2);
+      minZ = Math.min(minZ, w.y1, w.y2);
+      maxZ = Math.max(maxZ, w.y1, w.y2);
+    }
+    for (const f of lvl.furniture) {
+      minX = Math.min(minX, f.x - f.width / 2);
+      maxX = Math.max(maxX, f.x + f.width / 2);
+      minZ = Math.min(minZ, f.y - f.depth / 2);
+      maxZ = Math.max(maxZ, f.y + f.depth / 2);
+    }
   }
-  for (const f of fp.furniture) {
-    minX = Math.min(minX, f.x - f.width / 2);
-    maxX = Math.max(maxX, f.x + f.width / 2);
-    minZ = Math.min(minZ, f.y - f.depth / 2);
-    maxZ = Math.max(maxZ, f.y + f.depth / 2);
-  }
-  if (!Number.isFinite(minX)) return { cx: 4, cz: 3, span: 10 };
+  if (!Number.isFinite(minX)) return { cx: 4, cy: maxY * 0.4, cz: 3, span: 10, totalHeight: maxY };
   const cx = (minX + maxX) / 2;
   const cz = (minZ + maxZ) / 2;
-  const span = Math.max(6, maxX - minX, maxZ - minZ);
-  return { cx, cz, span };
+  const span = Math.max(6, maxX - minX, maxZ - minZ, maxY * 1.15);
+  return { cx, cy: maxY * 0.42, cz, span, totalHeight: maxY };
 }
 
 export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
@@ -129,20 +171,32 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
   presentationMode = false,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
-  const fp = doc.floorplan!;
+  const normalizedFp = useMemo(() => ensureFloorLevels(doc.floorplan!), [doc.floorplan]);
+  const fp = normalizedFp;
+  const levels = normalizedFp.levels!;
+  const activeLevel =
+    levels.find((l) => l.id === normalizedFp.activeLevelId) ?? levels[0];
+  const view3dScope: 'active' | 'all' =
+    levels.length > 1 ? normalizedFp.view3dScope ?? 'active' : 'active';
 
   const [navMode, setNavMode] = useState<NavMode>('orbit');
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [explodedLevels, setExplodedLevels] = useState(false);
   const [wallStart, setWallStart] = useState<{ x: number; z: number } | null>(null);
   const [wallCursor, setWallCursor] = useState<{ x: number; z: number } | null>(null);
 
   const lightingPreset: FloorLightingPreset = fp.lightingPreset ?? (darkMode ? 'evening' : 'daylight');
   const wallVisibility: FloorWallVisibility = fp.wallVisibility ?? 'full';
-  const defaultWallHeight = fp.wallHeight ?? 2.75;
+  const defaultWallHeight = activeLevel.wallHeight ?? fp.wallHeight ?? 2.75;
+  const activeFloorRenderY = getLevelRenderY(activeLevel, view3dScope, explodedLevels);
 
   // Keep fresh refs so WebGL event handlers never stale-close or force canvas remount
   const docRef = useRef(doc);
   docRef.current = doc;
+  const activeFloorRenderYRef = useRef(activeFloorRenderY);
+  activeFloorRenderYRef.current = activeFloorRenderY;
+  const explodedLevelsRef = useRef(explodedLevels);
+  explodedLevelsRef.current = explodedLevels;
   const activeToolRef = useRef(activeTool);
   activeToolRef.current = activeTool;
   const navModeRef = useRef(navMode);
@@ -213,17 +267,35 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
     [onUpdateDoc]
   );
 
+  const setView3dScope = useCallback(
+    (scope: 'active' | 'all') => {
+      onUpdateDoc(
+        {
+          ...docRef.current,
+          floorplan: { ...docRef.current.floorplan!, view3dScope: scope },
+        },
+        false
+      );
+      if (scope === 'active') setExplodedLevels(false);
+    },
+    [onUpdateDoc]
+  );
+
   // Camera transition helper
   const flyToPreset = useCallback((preset: 'iso' | 'top' | 'low' | 'walk') => {
     const eng = engineRef.current;
     if (!eng) return;
-    const { cx, cz, span } = computePlanBounds(docRef.current);
+    const { cx, cy, cz, span, totalHeight } = computePlanBounds(
+      docRef.current,
+      explodedLevelsRef.current
+    );
 
     if (preset === 'walk') {
       setNavMode('walk');
       eng.controls.enabled = false;
       eng.transitionTarget = null;
-      // Place eye-level camera inside first room or plan center
+      const baseY = activeFloorRenderYRef.current;
+      // Place eye-level camera inside first room or plan center on the active level
       const firstRoom = docRef.current.floorplan?.rooms[0];
       let startX = cx;
       let startZ = cz + span * 0.25;
@@ -231,7 +303,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
         startX = firstRoom.polygon.reduce((s, p) => s + p.x, 0) / firstRoom.polygon.length;
         startZ = firstRoom.polygon.reduce((s, p) => s + p.y, 0) / firstRoom.polygon.length;
       }
-      eng.camera.position.set(startX, 1.65, startZ);
+      eng.camera.position.set(startX, baseY + 1.65, startZ);
       eng.walkYaw = 0;
       eng.walkPitch = -0.05;
       eng.camera.rotation.order = 'YXZ';
@@ -244,21 +316,21 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
     eng.controls.enabled = true;
     eng.camera.rotation.order = 'XYZ';
 
-    const dist = Math.max(8, span * 1.18);
+    const dist = Math.max(8, span * 1.2);
     if (preset === 'iso') {
       eng.transitionTarget = {
-        pos: new THREE.Vector3(cx + dist * 0.72, dist * 0.74, cz + dist * 0.78),
-        lookAt: new THREE.Vector3(cx, 0.5, cz),
+        pos: new THREE.Vector3(cx + dist * 0.75, Math.max(dist * 0.72, totalHeight + 3.5), cz + dist * 0.78),
+        lookAt: new THREE.Vector3(cx, cy, cz),
       };
     } else if (preset === 'top') {
       eng.transitionTarget = {
-        pos: new THREE.Vector3(cx, dist * 1.38, cz + 0.25),
-        lookAt: new THREE.Vector3(cx, 0, cz),
+        pos: new THREE.Vector3(cx, totalHeight + dist * 1.32, cz + 0.25),
+        lookAt: new THREE.Vector3(cx, cy * 0.5, cz),
       };
     } else {
       eng.transitionTarget = {
-        pos: new THREE.Vector3(cx + dist * 0.65, 2.9, cz + dist * 0.75),
-        lookAt: new THREE.Vector3(cx, 1.0, cz),
+        pos: new THREE.Vector3(cx + dist * 0.68, Math.max(2.9, cy + 1.8), cz + dist * 0.78),
+        lookAt: new THREE.Vector3(cx, cy, cz),
       };
     }
     eng.requestRender();
@@ -480,7 +552,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
             camera.position.z += (-cosY * fwd - sinY * strafe) * speed;
           }
           if (elev !== 0) {
-            camera.position.y = Math.max(0.7, Math.min(4.5, camera.position.y + elev * speed * 0.65));
+            camera.position.y = Math.max(0.7, Math.min(28, camera.position.y + elev * speed * 0.65));
           }
           needsAnotherFrame = true;
         }
@@ -550,6 +622,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
         -((clientY - rect.top) / rect.height) * 2 + 1
       );
       engineState.raycaster.setFromCamera(_mouseNdc, camera);
+      _rayPlane.constant = -activeFloorRenderYRef.current;
       const hit = engineState.raycaster.ray.intersectPlane(_rayPlane, _vec3A);
       if (!hit) return null;
       const snap = docRef.current.settings.snapToGrid;
@@ -560,7 +633,10 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
       };
     };
 
-    const pickSceneTarget = (clientX: number, clientY: number): FloorSelectionItem | null => {
+    const pickSceneTarget = (
+      clientX: number,
+      clientY: number
+    ): (FloorSelectionItem & { levelId?: string }) | null => {
       const rect = dom.getBoundingClientRect();
       _mouseNdc.set(
         ((clientX - rect.left) / rect.width) * 2 - 1,
@@ -575,6 +651,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
             return {
               kind: cur.userData.kind as FloorSelectionItem['kind'],
               id: String(cur.userData.id),
+              levelId: cur.userData.levelId ? String(cur.userData.levelId) : undefined,
             };
           }
           cur = cur.parent;
@@ -644,14 +721,20 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
         return;
       }
 
-      // Orbit mode: check if clicking on an already-selected or clicked furniture item to drag it directly!
+      // Orbit mode: check if clicking on a furniture item on the active level to drag it directly!
       if (activeToolRef.current === 'select' && !readOnlyRef.current) {
         const picked = pickSceneTarget(e.clientX, e.clientY);
-        if (picked && picked.kind === 'furniture') {
-          const furn = docRef.current.floorplan?.furniture.find((f) => f.id === picked.id);
+        const curFp = docRef.current.floorplan;
+        const activeId = curFp ? ensureFloorLevels(curFp).activeLevelId : undefined;
+        if (
+          picked &&
+          picked.kind === 'furniture' &&
+          (!picked.levelId || picked.levelId === activeId)
+        ) {
+          const furn = curFp?.furniture.find((f) => f.id === picked.id);
           const floorPt = getFloorPoint(e.clientX, e.clientY);
           if (furn && !furn.locked && floorPt) {
-            onSelectItemsRef.current([picked]);
+            onSelectItemsRef.current([{ kind: picked.kind, id: picked.id }]);
             draggingFurniture = {
               id: furn.id,
               offsetX: furn.x - floorPt.x,
@@ -730,7 +813,16 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
       if (distMoved < 6 && activeToolRef.current !== 'wall') {
         const picked = pickSceneTarget(e.clientX, e.clientY);
         if (picked) {
-          onSelectItemsRef.current([picked]);
+          const curDoc = docRef.current;
+          const curFp = curDoc.floorplan;
+          if (curFp && picked.levelId) {
+            const norm = ensureFloorLevels(curFp);
+            if (picked.levelId !== norm.activeLevelId) {
+              const switchedFp = switchFloorLevel(curFp, picked.levelId);
+              onUpdateDocRef.current({ ...curDoc, floorplan: switchedFp }, false);
+            }
+          }
+          onSelectItemsRef.current([{ kind: picked.kind, id: picked.id }]);
         } else {
           onSelectItemsRef.current([]);
         }
@@ -882,7 +974,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
     eng.requestRender();
   }, [lightingPreset, doc.settings.showGrid]);
 
-  // 3. Rebuild 3D Architectural Plan (Rooms, Cut-out Walls + Openings, Furniture) on Doc Changes
+  // 3. Rebuild 3D Architectural Plan (Active Level OR All Stacked Levels) on Doc Changes
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng || !doc.floorplan) return;
@@ -909,98 +1001,144 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
     const selOpeningId =
       selectedItems.find((s) => s.kind === 'opening')?.id ?? null;
 
-    // A) Rooms (Extruded Floor Slabs with Real PBR Textures!)
-    if (fp.showRooms) {
-      for (const room of fp.rooms) {
-        if (room.polygon.length < 3) continue;
-        const shape = new THREE.Shape();
-        // Shape uses (x, -y) so rotating -90° around X maps (x, 0, y) cleanly onto XZ!
-        shape.moveTo(room.polygon[0].x, -room.polygon[0].y);
-        for (let i = 1; i < room.polygon.length; i++) {
-          shape.lineTo(room.polygon[i].x, -room.polygon[i].y);
-        }
-        shape.closePath();
-
-        const geo = new THREE.ShapeGeometry(shape);
-        // Normalize UVs in meters so textures tile at true architectural scale
-        const posAttr = geo.attributes.position;
-        const uvArr = new Float32Array(posAttr.count * 2);
-        const texId = (room.floorMaterial || 'hardwood') as SurfaceTextureId;
-        const tileM = SURFACE_TEXTURE_MAP[texId]?.tileMeters ?? 1.5;
-        for (let i = 0; i < posAttr.count; i++) {
-          uvArr[i * 2] = posAttr.getX(i) / tileM;
-          uvArr[i * 2 + 1] = posAttr.getY(i) / tileM;
-        }
-        geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
-
-        // If room.color is a default very pale 2D pastel, keep texture natural; otherwise tint cleanly
-        const mat = createSurfaceMaterial({
-          textureId: texId,
-          color: room.color || '#FFFFFF',
-          maxAnisotropy,
-          isSoftwareGl,
-          polygonOffset: true,
-        });
-        if (selRoomIds.has(room.id)) {
-          mat.emissive = new THREE.Color('#0D9488');
-          mat.emissiveIntensity = 0.2;
-        }
-
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.rotation.x = -Math.PI / 2;
-        mesh.position.y = 0.005;
-        mesh.receiveShadow = true;
-        mesh.userData = { kind: 'room', id: room.id };
-        planGroup.add(mesh);
-      }
-    }
-
-    // B) Walls with True Cut-Out Doors & Windows
+    const levelsToRender: FloorLevel[] =
+      view3dScope === 'all' ? levels : [activeLevel];
     const cutaway = wallVisibility === 'cutaway';
-    for (const wall of fp.walls) {
-      const wallOps = fp.openings.filter((o) => o.wallId === wall.id);
-      const wallGroup = buildWallWithOpenings3D(wall, wallOps, {
-        defaultWallHeight,
-        cutaway,
-        maxAnisotropy,
-        isSoftwareGl,
-        selectedWall: selWallIds.has(wall.id),
-        selectedOpeningId: selOpeningId,
-      });
-      planGroup.add(wallGroup);
-    }
 
-    // C) Furniture & Architectural Assets (60+ Composite 3D Models)
-    let activeRingItem: { x: number; y: number; r: number } | null = null;
-    if (fp.showFurniture) {
-      for (const furn of fp.furniture) {
-        const isSel = selFurnIds.has(furn.id);
-        const model = buildFloorAsset3D(furn, {
-          maxAnisotropy,
-          isSoftwareGl,
-          selected: isSel,
-        });
-        model.position.set(furn.x, 0.008, furn.y);
-        model.rotation.y = (-furn.rotation * Math.PI) / 180;
-        model.traverse((child) => {
-          child.userData = { kind: 'furniture', id: furn.id };
-        });
-        planGroup.add(model);
+    let activeRingItem: { x: number; y: number; z: number; r: number } | null = null;
 
-        if (isSel) {
-          activeRingItem = {
-            x: furn.x,
-            y: furn.y,
-            r: Math.max(furn.width, furn.depth) * 0.65 + 0.12,
-          };
+    for (const lvl of levelsToRender) {
+      const isActiveLvl = lvl.id === activeLevel.id;
+      const lvlBaseY = getLevelRenderY(lvl, view3dScope, explodedLevels);
+      const levelGroup = new THREE.Group();
+      levelGroup.position.y = lvlBaseY;
+
+      // For upper levels in All-Levels mode, render a crisp structural inter-floor slab underneath
+      if (view3dScope === 'all' && lvl.order > 0 && lvl.rooms.length > 0) {
+        for (const room of lvl.rooms) {
+          if (room.polygon.length < 3) continue;
+          const slabShape = new THREE.Shape();
+          slabShape.moveTo(room.polygon[0].x, -room.polygon[0].y);
+          for (let i = 1; i < room.polygon.length; i++) {
+            slabShape.lineTo(room.polygon[i].x, -room.polygon[i].y);
+          }
+          slabShape.closePath();
+
+          const slabGeo = new THREE.ExtrudeGeometry(slabShape, {
+            depth: SLAB_THICKNESS_M,
+            bevelEnabled: false,
+          });
+          const slabMat = new THREE.MeshStandardMaterial({
+            color: isActiveLvl ? '#D6DCE5' : '#CBD5E1',
+            roughness: 0.88,
+            metalness: 0.04,
+          });
+          const slabMesh = new THREE.Mesh(slabGeo, slabMat);
+          slabMesh.rotation.x = -Math.PI / 2;
+          slabMesh.position.y = -SLAB_THICKNESS_M;
+          slabMesh.castShadow = !isSoftwareGl;
+          slabMesh.receiveShadow = true;
+          slabMesh.userData = { kind: 'room', id: room.id, levelId: lvl.id };
+          levelGroup.add(slabMesh);
         }
       }
+
+      // A) Rooms (Extruded Floor Surfaces with Real PBR Textures!)
+      if (fp.showRooms) {
+        for (const room of lvl.rooms) {
+          if (room.polygon.length < 3) continue;
+          const shape = new THREE.Shape();
+          shape.moveTo(room.polygon[0].x, -room.polygon[0].y);
+          for (let i = 1; i < room.polygon.length; i++) {
+            shape.lineTo(room.polygon[i].x, -room.polygon[i].y);
+          }
+          shape.closePath();
+
+          const geo = new THREE.ShapeGeometry(shape);
+          const posAttr = geo.attributes.position;
+          const uvArr = new Float32Array(posAttr.count * 2);
+          const texId = (room.floorMaterial || 'hardwood') as SurfaceTextureId;
+          const tileM = SURFACE_TEXTURE_MAP[texId]?.tileMeters ?? 1.5;
+          for (let i = 0; i < posAttr.count; i++) {
+            uvArr[i * 2] = posAttr.getX(i) / tileM;
+            uvArr[i * 2 + 1] = posAttr.getY(i) / tileM;
+          }
+          geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+
+          const mat = createSurfaceMaterial({
+            textureId: texId,
+            color: room.color || '#FFFFFF',
+            maxAnisotropy,
+            isSoftwareGl,
+            polygonOffset: true,
+          });
+          if (isActiveLvl && selRoomIds.has(room.id)) {
+            mat.emissive = new THREE.Color('#0D9488');
+            mat.emissiveIntensity = 0.2;
+          }
+
+          const mesh = new THREE.Mesh(geo, mat);
+          mesh.rotation.x = -Math.PI / 2;
+          mesh.position.y = 0.005;
+          mesh.receiveShadow = true;
+          mesh.userData = { kind: 'room', id: room.id, levelId: lvl.id };
+          levelGroup.add(mesh);
+        }
+      }
+
+      // B) Walls with True Cut-Out Doors & Windows
+      for (const wall of lvl.walls) {
+        const wallOps = lvl.openings.filter((o) => o.wallId === wall.id);
+        const wallGroup = buildWallWithOpenings3D(wall, wallOps, {
+          defaultWallHeight: lvl.wallHeight || defaultWallHeight,
+          cutaway,
+          maxAnisotropy,
+          isSoftwareGl,
+          selectedWall: isActiveLvl && selWallIds.has(wall.id),
+          selectedOpeningId: isActiveLvl ? selOpeningId : null,
+        });
+        wallGroup.traverse((child) => {
+          if (child.userData && child.userData.kind) {
+            child.userData.levelId = lvl.id;
+          }
+        });
+        levelGroup.add(wallGroup);
+      }
+
+      // C) Furniture & Architectural Assets (60+ Composite 3D Models + Custom Drawn Assets)
+      if (fp.showFurniture) {
+        for (const furn of lvl.furniture) {
+          const isSel = isActiveLvl && selFurnIds.has(furn.id);
+          const model = buildFloorAsset3D(furn, {
+            maxAnisotropy,
+            isSoftwareGl,
+            selected: isSel,
+          });
+          model.position.set(furn.x, 0.008, furn.y);
+          model.rotation.y = (-furn.rotation * Math.PI) / 180;
+          model.traverse((child) => {
+            child.userData = { kind: 'furniture', id: furn.id, levelId: lvl.id };
+          });
+          levelGroup.add(model);
+
+          if (isSel) {
+            activeRingItem = {
+              x: furn.x,
+              y: lvlBaseY + 0.028,
+              z: furn.y,
+              r: Math.max(furn.width, furn.depth) * 0.65 + 0.12,
+            };
+          }
+        }
+      }
+
+      planGroup.add(levelGroup);
     }
 
-    // Update selection ring
+    // Update selection ring at active story elevation
     if (activeRingItem) {
       selectionRing.visible = true;
-      selectionRing.position.set(activeRingItem.x, 0.028, activeRingItem.y);
+      selectionRing.position.set(activeRingItem.x, activeRingItem.y, activeRingItem.z);
       selectionRing.scale.set(activeRingItem.r * 2, 1, activeRingItem.r * 2);
     } else {
       selectionRing.visible = false;
@@ -1008,10 +1146,10 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
 
     eng.requestRender();
   }, [
-    fp.walls,
-    fp.openings,
-    fp.rooms,
-    fp.furniture,
+    levels,
+    activeLevel,
+    view3dScope,
+    explodedLevels,
     fp.showRooms,
     fp.showFurniture,
     defaultWallHeight,
@@ -1019,7 +1157,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
     selectedItems,
   ]);
 
-  // 4. Live 3D Wall Drawing Preview Ghost
+  // 4. Live 3D Wall Drawing Preview Ghost (aligned to active story elevation)
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
@@ -1034,6 +1172,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
       const dx = wallCursor.x - wallStart.x;
       const dz = wallCursor.z - wallStart.z;
       const len = Math.hypot(dx, dz);
+      const baseY = activeFloorRenderY;
       if (len > 0.08) {
         const h = wallVisibility === 'cutaway' ? 1.25 : defaultWallHeight;
         const geo = new THREE.BoxGeometry(len, h, 0.16);
@@ -1044,7 +1183,11 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
           roughness: 0.4,
         });
         const mesh = new THREE.Mesh(geo, mat);
-        mesh.position.set((wallStart.x + wallCursor.x) / 2, h / 2, (wallStart.z + wallCursor.z) / 2);
+        mesh.position.set(
+          (wallStart.x + wallCursor.x) / 2,
+          baseY + h / 2,
+          (wallStart.z + wallCursor.z) / 2
+        );
         mesh.rotation.y = -Math.atan2(dz, dx);
         previewGroup.add(mesh);
       }
@@ -1053,12 +1196,12 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
         new THREE.CylinderGeometry(0.1, 0.1, 0.5, 14),
         new THREE.MeshBasicMaterial({ color: '#0D9488' })
       );
-      post.position.set(wallStart.x, 0.25, wallStart.z);
+      post.position.set(wallStart.x, baseY + 0.25, wallStart.z);
       previewGroup.add(post);
     }
 
     eng.requestRender();
-  }, [activeTool, wallStart, wallCursor, defaultWallHeight, wallVisibility]);
+  }, [activeTool, wallStart, wallCursor, defaultWallHeight, wallVisibility, activeFloorRenderY]);
 
   // 5. Drag & Drop Library Assets directly onto the 3D Floor or Nearest Wall!
   const handleDropIn3D = (e: React.DragEvent<HTMLDivElement>) => {
@@ -1072,6 +1215,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
       -((e.clientY - rect.top) / rect.height) * 2 + 1
     );
     eng.raycaster.setFromCamera(_mouseNdc, eng.camera);
+    _rayPlane.constant = -activeFloorRenderYRef.current;
     const hit = eng.raycaster.ray.intersectPlane(_rayPlane, _vec3B);
     if (!hit) {
       onDropLibraryItemDone();
@@ -1107,6 +1251,7 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
     }
 
     if (
+      item.customFloorTemplate?.kind === 'opening' ||
       item.floorItemKind === 'door' ||
       item.floorItemKind === 'double-door' ||
       item.floorItemKind === 'sliding-door' ||
@@ -1124,16 +1269,25 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
         }
       }
       if (bestWall) {
-        const opWidth = item.realWidthM ?? 0.9;
-        const newOp: FloorOpening = {
-          id: makeId('op'),
-          wallId: bestWall.id,
-          kind: item.floorItemKind,
-          offsetRatio: clampOpeningRatioForWall(bestRatio, opWidth, bestWall),
-          width: opWidth,
-          swing: 'right',
-          swingInward: true,
-        };
+        const tpl = item.customFloorTemplate;
+        const opWidth = tpl?.width ?? item.realWidthM ?? 0.9;
+        const clampedRatio = clampOpeningRatioForWall(bestRatio, opWidth, bestWall);
+        const newOp: FloorOpening = tpl
+          ? createFloorOpeningFromTemplate(
+              tpl,
+              bestWall.id,
+              clampedRatio,
+              item.customComponentId
+            )
+          : {
+              id: makeId('op'),
+              wallId: bestWall.id,
+              kind: item.floorItemKind as FloorOpening['kind'],
+              offsetRatio: clampedRatio,
+              width: opWidth,
+              swing: 'right',
+              swingInward: true,
+            };
         onUpdateDoc({ ...doc, floorplan: { ...fp, openings: [...fp.openings, newOp] } }, true);
         onSelectItems([{ kind: 'opening', id: newOp.id }]);
       }
@@ -1141,12 +1295,21 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
       return;
     }
 
-    const metrics = getDefaultAsset3DMetrics(item.type);
-    const furn = {
-      ...createFurnitureFromLibraryItem(item, mx, my),
-      height: metrics.height,
-      texture: metrics.defaultTexture,
-    };
+    const furn = item.customFloorTemplate
+      ? createFloorFurnitureFromTemplate(
+          item.customFloorTemplate,
+          mx,
+          my,
+          item.customComponentId
+        )
+      : (() => {
+          const metrics = getDefaultAsset3DMetrics(item.type);
+          return {
+            ...createFurnitureFromLibraryItem(item, mx, my),
+            height: metrics.height,
+            texture: metrics.defaultTexture,
+          };
+        })();
     onUpdateDoc({ ...doc, floorplan: { ...fp, furniture: [...fp.furniture, furn] } }, true);
     onSelectItems([{ kind: 'furniture', id: furn.id }]);
     onDropLibraryItemDone();
@@ -1273,6 +1436,72 @@ export const FloorPlan3DCanvas: React.FC<FloorPlan3DCanvasProps> = ({
           </div>
 
           <div className="w-px h-4 bg-slate-700/80" />
+
+          {/* Multi-Level 3D Scope: Single Level vs All Levels (+ Explode toggle) */}
+          {levels.length > 1 && (
+            <>
+              <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#070B12] border border-slate-800">
+                <Tooltip
+                  label={`Active Level Only (${activeLevel.name})`}
+                  description="Isolate and inspect only the currently selected building story in 3D"
+                  side="top"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setView3dScope('active')}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      view3dScope === 'active'
+                        ? 'bg-teal-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Layers className="w-3 h-3" />
+                    <span>1 Level</span>
+                  </button>
+                </Tooltip>
+                <Tooltip
+                  label={`All ${levels.length} Levels Stacked`}
+                  description="View the entire multi-story structure assembled together in 3D"
+                  side="top"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setView3dScope('all')}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                      view3dScope === 'all'
+                        ? 'bg-teal-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Building2 className="w-3 h-3" />
+                    <span>All ({levels.length})</span>
+                  </button>
+                </Tooltip>
+                {view3dScope === 'all' && (
+                  <Tooltip
+                    label={explodedLevels ? 'Collapse Stories' : 'Explode Stories Vertically'}
+                    description="Separate floors vertically to inspect interior rooms across every level"
+                    side="top"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setExplodedLevels((v) => !v)}
+                      className={`p-1 rounded-md transition-colors ${
+                        explodedLevels
+                          ? 'bg-amber-500/25 text-amber-300'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                      aria-label="Toggle exploded multi-story view"
+                    >
+                      <UnfoldVertical className="w-3.5 h-3.5" />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+
+              <div className="w-px h-4 bg-slate-700/80" />
+            </>
+          )}
 
           {/* Wall Cutaway Toggle */}
           <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#070B12] border border-slate-800">

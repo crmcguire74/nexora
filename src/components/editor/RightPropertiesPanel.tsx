@@ -1,12 +1,20 @@
 import React, { useMemo } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowDownUp,
   ArrowLeftRight,
+  ArrowUp,
+  BookmarkPlus,
+  Building2,
+  Copy,
   Grid,
   Info,
+  Layers,
   Plus,
   RotateCw,
+  ScanLine,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import {
@@ -40,8 +48,20 @@ import {
   WALL_COLOR_SWATCHES,
 } from '../../engine/floor3dMaterials';
 import { getDefaultAsset3DMetrics } from '../../engine/floor3dAssets';
+import {
+  addFloorLevel,
+  deleteFloorLevel,
+  ensureFloorLevels,
+  moveFloorLevelOrder,
+  renameFloorLevel,
+  switchFloorLevel,
+  updateFloorLevelHeight,
+} from '../../engine/floorLevels';
 import { SurfaceMaterialPicker } from './SurfaceMaterialPicker';
-import { InteractiveAsset3DPreview } from './Asset3DPreview';
+import {
+  InteractiveAsset3DPreview,
+  InteractiveOpening3DPreview,
+} from './Asset3DPreview';
 
 interface RightPropertiesPanelProps {
   doc: DiagramDocument;
@@ -56,6 +76,10 @@ interface RightPropertiesPanelProps {
   onApplyLayout: (dir: LayoutDirection) => void;
   onFocusObject: (id: string) => void;
   onSaveAsTemplate: () => void;
+  onEditFloorItemInBuilder?: (item: { kind: 'furniture' | 'opening'; id: string }) => void;
+  onSaveFloorItemAsComponent?: (item: { kind: 'furniture' | 'opening'; id: string }) => void;
+  onOpenFloorScanModal?: () => void;
+  onClearFloorSelection?: () => void;
   readOnly?: boolean;
 }
 
@@ -72,6 +96,10 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
   onApplyLayout,
   onFocusObject,
   onSaveAsTemplate,
+  onEditFloorItemInBuilder,
+  onSaveFloorItemAsComponent,
+  onOpenFloorScanModal,
+  onClearFloorSelection,
   readOnly = false,
 }) => {
   const issues = useMemo(() => validateDiagram(doc), [doc]);
@@ -630,6 +658,32 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             {/* Interactive Rotatable 3D Asset Preview */}
             <InteractiveAsset3DPreview furniture={f} darkMode={darkMode} />
 
+            {/* Edit 2D/3D Structure & Save as Reusable Component */}
+            {!readOnly && (onEditFloorItemInBuilder || onSaveFloorItemAsComponent) && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {onEditFloorItemInBuilder && (
+                  <button
+                    type="button"
+                    onClick={() => onEditFloorItemInBuilder({ kind: 'furniture', id: f.id })}
+                    className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#080D16] text-slate-700 dark:text-slate-200 hover:border-teal-500/60 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>Edit 2D/3D</span>
+                  </button>
+                )}
+                {onSaveFloorItemAsComponent && (
+                  <button
+                    type="button"
+                    onClick={() => onSaveFloorItemAsComponent({ kind: 'furniture', id: f.id })}
+                    className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-teal-600 hover:bg-teal-700 text-white transition-colors"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                    <span>Save Asset</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             <label className="block">
               <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">Label</span>
               <input
@@ -1021,12 +1075,68 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
           <aside className="w-72 h-full shrink-0 bg-white dark:bg-[#0C121E] border-l border-slate-200 dark:border-slate-800/80 overflow-y-auto p-4 space-y-4">
             <div>
               <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 capitalize">
-                {op.kind.replace('-', ' ')}
+                {op.label || op.kind.replace('-', ' ')}
               </h3>
               <p className="text-xs font-mono text-slate-500 tabular-nums mt-0.5">
                 {formatLength(op.width, fp.unit)} wide × {formatLength(curH, fp.unit)} tall
               </p>
             </div>
+
+            {/* Interactive Rotatable 3D Opening Cutaway Preview */}
+            <InteractiveOpening3DPreview opening={op} darkMode={darkMode} />
+
+            {/* Edit in Builder & Save as Reusable Component */}
+            {!readOnly && (onEditFloorItemInBuilder || onSaveFloorItemAsComponent) && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {onEditFloorItemInBuilder && (
+                  <button
+                    type="button"
+                    onClick={() => onEditFloorItemInBuilder({ kind: 'opening', id: op.id })}
+                    className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#080D16] text-slate-700 dark:text-slate-200 hover:border-teal-500/60 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>Edit 2D/3D</span>
+                  </button>
+                )}
+                {onSaveFloorItemAsComponent && (
+                  <button
+                    type="button"
+                    onClick={() => onSaveFloorItemAsComponent({ kind: 'opening', id: op.id })}
+                    className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-teal-600 hover:bg-teal-700 text-white transition-colors"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                    <span>Save Asset</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <label className="block">
+              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                Label
+              </span>
+              <input
+                type="text"
+                value={op.label ?? ''}
+                placeholder={op.kind.replace('-', ' ')}
+                disabled={readOnly}
+                onChange={(e) =>
+                  onUpdateDoc(
+                    {
+                      ...doc,
+                      floorplan: {
+                        ...fp,
+                        openings: fp.openings.map((it) =>
+                          it.id === op.id ? { ...it, label: e.target.value } : it
+                        ),
+                      },
+                    },
+                    true
+                  )
+                }
+                className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-md bg-slate-50 dark:bg-[#080D16] border border-slate-200 dark:border-slate-800 focus:border-teal-500 focus:outline-none text-slate-900 dark:text-slate-100"
+              />
+            </label>
 
             <div className="grid grid-cols-2 gap-2">
               <label>
@@ -1090,35 +1200,104 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             </div>
 
             {isWin && (
-              <label className="block">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                  Sill Height ({unitSuffix})
-                </span>
-                <input
-                  type="number"
-                  step={dimStep}
-                  min={0}
-                  value={metersToInputValue(curSill, fp.unit)}
-                  disabled={readOnly}
-                  onChange={(e) =>
-                    onUpdateDoc(
-                      {
-                        ...doc,
-                        floorplan: {
-                          ...fp,
-                          openings: fp.openings.map((it) =>
-                            it.id === op.id
-                              ? { ...it, sillHeight: Math.max(0, inputValueToMeters(Number(e.target.value), fp.unit)) }
-                              : it
-                          ),
+              <>
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Sill Height ({unitSuffix})
+                  </span>
+                  <input
+                    type="number"
+                    step={dimStep}
+                    min={0}
+                    value={metersToInputValue(curSill, fp.unit)}
+                    disabled={readOnly}
+                    onChange={(e) =>
+                      onUpdateDoc(
+                        {
+                          ...doc,
+                          floorplan: {
+                            ...fp,
+                            openings: fp.openings.map((it) =>
+                              it.id === op.id
+                                ? { ...it, sillHeight: Math.max(0, inputValueToMeters(Number(e.target.value), fp.unit)) }
+                                : it
+                            ),
+                          },
                         },
-                      },
-                      true
-                    )
-                  }
-                  className="mt-1 w-full px-2 py-1.5 text-xs font-mono tabular-nums rounded-md bg-slate-50 dark:bg-[#080D16] border border-slate-200 dark:border-slate-800 focus:border-teal-500 focus:outline-none"
-                />
-              </label>
+                        true
+                      )
+                    }
+                    className="mt-1 w-full px-2 py-1.5 text-xs font-mono tabular-nums rounded-md bg-slate-50 dark:bg-[#080D16] border border-slate-200 dark:border-slate-800 focus:border-teal-500 focus:outline-none"
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label>
+                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Cols (Panes)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={6}
+                      value={op.mullionsX ?? (op.width > 1.2 ? 2 : 1)}
+                      disabled={readOnly}
+                      onChange={(e) =>
+                        onUpdateDoc(
+                          {
+                            ...doc,
+                            floorplan: {
+                              ...fp,
+                              openings: fp.openings.map((it) =>
+                                it.id === op.id
+                                  ? {
+                                      ...it,
+                                      mullionsX: Math.max(1, Math.min(6, parseInt(e.target.value, 10) || 1)),
+                                    }
+                                  : it
+                              ),
+                            },
+                          },
+                          true
+                        )
+                      }
+                      className="mt-1 w-full px-2 py-1.5 text-xs font-mono tabular-nums rounded-md bg-slate-50 dark:bg-[#080D16] border border-slate-200 dark:border-slate-800 focus:border-teal-500 focus:outline-none"
+                    />
+                  </label>
+                  <label>
+                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Rows (Panes)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={4}
+                      value={op.mullionsY ?? 1}
+                      disabled={readOnly}
+                      onChange={(e) =>
+                        onUpdateDoc(
+                          {
+                            ...doc,
+                            floorplan: {
+                              ...fp,
+                              openings: fp.openings.map((it) =>
+                                it.id === op.id
+                                  ? {
+                                      ...it,
+                                      mullionsY: Math.max(1, Math.min(4, parseInt(e.target.value, 10) || 1)),
+                                    }
+                                  : it
+                              ),
+                            },
+                          },
+                          true
+                        )
+                      }
+                      className="mt-1 w-full px-2 py-1.5 text-xs font-mono tabular-nums rounded-md bg-slate-50 dark:bg-[#080D16] border border-slate-200 dark:border-slate-800 focus:border-teal-500 focus:outline-none"
+                    />
+                  </label>
+                </div>
+              </>
             )}
 
             <SurfaceMaterialPicker
@@ -1618,8 +1797,253 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
         </div>
       )}
 
-      {/* Floor Plan Units & Visibility */}
-      {doc.type === 'floorplan' && doc.floorplan && (
+      {/* Floor Plan Levels, Scanner, Units & Visibility */}
+      {doc.type === 'floorplan' && doc.floorplan && (() => {
+        const normFp = ensureFloorLevels(doc.floorplan);
+        const orderedLevels = normFp.levels!;
+        const activeLvl =
+          orderedLevels.find((l) => l.id === normFp.activeLevelId) ?? orderedLevels[0];
+        // Display top-down (highest floor on top, ground/basement at bottom)
+        const displayLevels = [...orderedLevels].reverse();
+
+        return (
+        <>
+        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <Building2 className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+              <span>Building Levels ({orderedLevels.length})</span>
+            </div>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateDoc(
+                    {
+                      ...doc,
+                      floorplan: addFloorLevel(doc.floorplan!, {
+                        position: 'above',
+                        copyMode: 'exterior',
+                      }),
+                    },
+                    true
+                  );
+                  onClearFloorSelection?.();
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 text-[10px] font-semibold text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/60"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Add Level</span>
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            {displayLevels.map((lvl) => {
+              const isActive = lvl.id === activeLvl.id;
+              return (
+                <div
+                  key={lvl.id}
+                  onClick={() => {
+                    if (!isActive) {
+                      onUpdateDoc(
+                        { ...doc, floorplan: switchFloorLevel(doc.floorplan!, lvl.id) },
+                        false
+                      );
+                      onClearFloorSelection?.();
+                    }
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition-colors ${
+                    isActive
+                      ? 'bg-teal-50/80 dark:bg-teal-950/45 border-teal-300 dark:border-teal-700'
+                      : 'bg-slate-50/70 dark:bg-[#080D16] border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-flex items-center justify-center w-5 h-5 rounded text-[10px] font-mono font-bold shrink-0 ${
+                      isActive
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    L{lvl.order + 1}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {lvl.name}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                      {lvl.rooms.length} rm · {lvl.walls.length} walls · +{formatLength(lvl.elevation, normFp.unit)}
+                    </div>
+                  </div>
+                  {!readOnly && orderedLevels.length > 1 && (
+                    <div
+                      className="flex items-center gap-0.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        disabled={lvl.order === orderedLevels.length - 1}
+                        onClick={() =>
+                          onUpdateDoc(
+                            {
+                              ...doc,
+                              floorplan: moveFloorLevelOrder(doc.floorplan!, lvl.id, 'up'),
+                            },
+                            true
+                          )
+                        }
+                        className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-25"
+                        title="Move story higher"
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={lvl.order === 0}
+                        onClick={() =>
+                          onUpdateDoc(
+                            {
+                              ...doc,
+                              floorplan: moveFloorLevelOrder(doc.floorplan!, lvl.id, 'down'),
+                            },
+                            true
+                          )
+                        }
+                        className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-25"
+                        title="Move story lower"
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onUpdateDoc(
+                            {
+                              ...doc,
+                              floorplan: deleteFloorLevel(doc.floorplan!, lvl.id),
+                            },
+                            true
+                          );
+                          onClearFloorSelection?.();
+                        }}
+                        className="p-1 rounded text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                        title="Delete level"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Active Level Name & Quick Duplicate */}
+          <div className="flex items-end gap-1.5">
+            <label className="block flex-1 min-w-0">
+              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                Active Level Name
+              </span>
+              <input
+                type="text"
+                value={activeLvl.name}
+                disabled={readOnly}
+                onChange={(e) =>
+                  onUpdateDoc(
+                    {
+                      ...doc,
+                      floorplan: renameFloorLevel(doc.floorplan!, activeLvl.id, e.target.value),
+                    },
+                    false
+                  )
+                }
+                className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-md bg-slate-50 dark:bg-[#080D16] border border-slate-200 dark:border-slate-800 focus:border-teal-500 focus:outline-none text-slate-900 dark:text-slate-100"
+              />
+            </label>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateDoc(
+                    {
+                      ...doc,
+                      floorplan: addFloorLevel(doc.floorplan!, {
+                        name: `${activeLvl.name} Copy`,
+                        position: 'above',
+                        copyMode: 'duplicate',
+                      }),
+                    },
+                    true
+                  );
+                  onClearFloorSelection?.();
+                }}
+                title="Duplicate active level above"
+                className="p-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#080D16] text-slate-600 dark:text-slate-300 hover:border-teal-500 hover:text-teal-700 dark:hover:text-teal-300"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* 3D Scope Selector when multi-level */}
+          {orderedLevels.length > 1 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                3D Structure Scope
+              </div>
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#080D16] border border-slate-200/80 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateDoc(
+                      { ...doc, floorplan: { ...doc.floorplan!, view3dScope: 'active' } },
+                      false
+                    )
+                  }
+                  className={`flex items-center justify-center gap-1 py-1.5 text-[11px] font-semibold rounded-md transition-colors ${
+                    (normFp.view3dScope ?? 'active') === 'active'
+                      ? 'bg-white dark:bg-[#141F32] text-teal-800 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>Active Level</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateDoc(
+                      { ...doc, floorplan: { ...doc.floorplan!, view3dScope: 'all' } },
+                      false
+                    )
+                  }
+                  className={`flex items-center justify-center gap-1 py-1.5 text-[11px] font-semibold rounded-md transition-colors ${
+                    normFp.view3dScope === 'all'
+                      ? 'bg-white dark:bg-[#141F32] text-teal-800 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Building2 className="w-3 h-3" />
+                  <span>All Levels</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Upload & Scan Floor Plan Trigger */}
+          {!readOnly && onOpenFloorScanModal && (
+            <button
+              type="button"
+              onClick={onOpenFloorScanModal}
+              className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold transition-colors shadow-xs"
+            >
+              <ScanLine className="w-3.5 h-3.5" />
+              <span>Upload &amp; Scan Floor Plan</span>
+            </button>
+          )}
+        </div>
+
         <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
           <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
             Measurement System
@@ -1709,25 +2133,26 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
 
           <label className="block pt-1">
             <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-              Default Ceiling Height ({getDimensionInputSuffix(doc.floorplan.unit)})
+              {orderedLevels.length > 1 ? `${activeLvl.name} Ceiling Height` : 'Default Ceiling Height'} ({getDimensionInputSuffix(doc.floorplan.unit)})
             </span>
             <input
               type="number"
               step={doc.floorplan.unit === 'mm' ? 100 : doc.floorplan.unit === 'cm' ? 10 : 0.1}
               min={1}
-              value={metersToInputValue(doc.floorplan.wallHeight ?? 2.75, doc.floorplan.unit)}
+              value={metersToInputValue(activeLvl.wallHeight ?? 2.75, doc.floorplan.unit)}
               disabled={readOnly}
               onChange={(e) =>
                 onUpdateDoc(
                   {
                     ...doc,
-                    floorplan: {
-                      ...doc.floorplan!,
-                      wallHeight: Math.max(
-                        1.2,
+                    floorplan: updateFloorLevelHeight(
+                      doc.floorplan!,
+                      activeLvl.id,
+                      Math.max(
+                        1.8,
                         inputValueToMeters(Number(e.target.value), doc.floorplan!.unit)
-                      ),
-                    },
+                      )
+                    ),
                   },
                   true
                 )
@@ -1759,9 +2184,30 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
                 />
               </label>
             ))}
+            {orderedLevels.length > 1 && (
+              <label className="flex items-center justify-between text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <span>Show Level Below Ghost (2D)</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(normFp.showLevelUnderlay)}
+                  onChange={(e) =>
+                    onUpdateDoc(
+                      {
+                        ...doc,
+                        floorplan: { ...doc.floorplan!, showLevelUnderlay: e.target.checked },
+                      },
+                      false
+                    )
+                  }
+                  className="rounded border-slate-300 dark:border-slate-700 accent-teal-600 text-teal-600"
+                />
+              </label>
+            )}
           </div>
         </div>
-      )}
+        </>
+        );
+      })()}
 
       {/* Architecture Environment Filter */}
       {doc.type === 'architecture' && (

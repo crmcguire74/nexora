@@ -25,6 +25,11 @@ import {
   scaleConnectedSpace,
 } from '../../engine/geometry';
 import { createFurnitureFromLibraryItem, LibraryItem } from '../../engine/libraries';
+import {
+  createFloorFurnitureFromTemplate,
+  createFloorOpeningFromTemplate,
+} from '../../engine/customFloorComponents';
+import { getUnderlayLevel } from '../../engine/floorLevels';
 import { makeId } from '../../engine/templates';
 
 type SpaceResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -302,7 +307,12 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     [viewport, ppm]
   );
 
-  // Snap meters to existing wall endpoints or 0.25m grid + 90-degree orthogonality
+  const underlayLevel = useMemo(
+    () => (fp.showLevelUnderlay ? getUnderlayLevel(fp) : null),
+    [fp]
+  );
+
+  // Snap meters to existing wall endpoints (and underlay corners when enabled) or 0.25m grid + 90-degree orthogonality
   const snapWallPoint = useCallback(
     (raw: { x: number; y: number }, anchor?: { x: number; y: number } | null) => {
       let x = Math.round(raw.x * 4) / 4;
@@ -314,7 +324,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         if (Math.abs(raw.y - anchor.y) < 0.22) y = anchor.y;
       }
 
-      // Snap to existing wall endpoints within 0.25m
+      // Snap to existing wall endpoints within 0.28m
       for (const w of fp.walls) {
         if (Math.hypot(raw.x - w.x1, raw.y - w.y1) < 0.28) {
           return { x: w.x1, y: w.y1 };
@@ -323,9 +333,21 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           return { x: w.x2, y: w.y2 };
         }
       }
+
+      // Also snap to reference underlay wall corners for vertical wall alignment across stories
+      if (underlayLevel) {
+        for (const w of underlayLevel.walls) {
+          if (Math.hypot(raw.x - w.x1, raw.y - w.y1) < 0.24) {
+            return { x: w.x1, y: w.y1 };
+          }
+          if (Math.hypot(raw.x - w.x2, raw.y - w.y2) < 0.24) {
+            return { x: w.x2, y: w.y2 };
+          }
+        }
+      }
       return { x, y };
     },
-    [fp.walls]
+    [fp.walls, underlayLevel]
   );
 
   useEffect(() => {
@@ -823,6 +845,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     }
 
     if (
+      draggingLibraryItem.customFloorTemplate?.kind === 'opening' ||
       draggingLibraryItem.floorItemKind === 'door' ||
       draggingLibraryItem.floorItemKind === 'double-door' ||
       draggingLibraryItem.floorItemKind === 'sliding-door' ||
@@ -840,15 +863,25 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         }
       }
       if (bestWall) {
-        const newOp: FloorOpening = {
-          id: makeId('op'),
-          wallId: bestWall.id,
-          kind: draggingLibraryItem.floorItemKind,
-          offsetRatio: Number(bestRatio.toFixed(3)),
-          width: draggingLibraryItem.realWidthM ?? 0.9,
-          swing: 'right',
-          swingInward: true,
-        };
+        const tpl = draggingLibraryItem.customFloorTemplate;
+        const opWidth = tpl?.width ?? draggingLibraryItem.realWidthM ?? 0.9;
+        const clampedRatio = clampOpeningRatioForWall(bestRatio, opWidth, bestWall);
+        const newOp: FloorOpening = tpl
+          ? createFloorOpeningFromTemplate(
+              tpl,
+              bestWall.id,
+              clampedRatio,
+              draggingLibraryItem.customComponentId
+            )
+          : {
+              id: makeId('op'),
+              wallId: bestWall.id,
+              kind: draggingLibraryItem.floorItemKind as FloorOpening['kind'],
+              offsetRatio: clampedRatio,
+              width: opWidth,
+              swing: 'right',
+              swingInward: true,
+            };
         onUpdateDoc({ ...doc, floorplan: { ...fp, openings: [...fp.openings, newOp] } }, true);
         onSelectItems([{ kind: 'opening', id: newOp.id }]);
       }
@@ -856,8 +889,15 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       return;
     }
 
-    // Furniture item
-    const item = createFurnitureFromLibraryItem(draggingLibraryItem, m.x, m.y);
+    // Furniture item (custom component template or built-in library asset)
+    const item = draggingLibraryItem.customFloorTemplate
+      ? createFloorFurnitureFromTemplate(
+          draggingLibraryItem.customFloorTemplate,
+          m.x,
+          m.y,
+          draggingLibraryItem.customComponentId
+        )
+      : createFurnitureFromLibraryItem(draggingLibraryItem, m.x, m.y);
     onUpdateDoc({ ...doc, floorplan: { ...fp, furniture: [...fp.furniture, item] } }, true);
     onSelectItems([{ kind: 'furniture', id: item.id }]);
     onDropLibraryItemDone();
@@ -876,6 +916,151 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     const isSel = isSelectedItem('furniture', f.id) || inMarquee;
     const stroke = isSel ? '#2563EB' : isBlueprint ? '#93C5FD' : darkMode ? '#64748B' : '#475569';
     const fill = isBlueprint ? 'rgba(56, 189, 248, 0.16)' : darkMode ? '#1E293B' : f.color;
+
+    // Custom parametric & freehand-drawn multi-part component 2D architectural plan projection
+    if (f.customParts && f.customParts.length > 0) {
+      const shape2d = f.customShape2d ?? 'rect';
+      const customFill = isBlueprint ? 'rgba(56, 189, 248, 0.18)' : f.color;
+      const customFillOpacity = isBlueprint ? 1 : darkMode ? 0.52 : 0.88;
+      const sortedParts = [...f.customParts].sort((a, b) => a.ry - b.ry);
+      return (
+        <g>
+          {shape2d === 'custom' ? (
+            isSel && (
+              <rect
+                x={-w / 2}
+                y={-h / 2}
+                width={w}
+                height={h}
+                rx={3}
+                fill="none"
+                stroke="#2563EB"
+                strokeWidth={1}
+                strokeDasharray="4 3"
+              />
+            )
+          ) : shape2d === 'circle' ? (
+            <ellipse
+              cx={0}
+              cy={0}
+              rx={w / 2}
+              ry={h / 2}
+              fill={customFill}
+              fillOpacity={customFillOpacity}
+              stroke={stroke}
+              strokeWidth={isSel ? 2 : 1.5}
+            />
+          ) : shape2d === 'l-shape' ? (
+            <path
+              d={`M ${-w / 2} ${-h / 2} H ${w / 2} V ${-h * 0.05} H ${-w * 0.05} V ${h / 2} H ${-w / 2} Z`}
+              fill={customFill}
+              fillOpacity={customFillOpacity}
+              stroke={stroke}
+              strokeWidth={isSel ? 2 : 1.5}
+              strokeLinejoin="round"
+            />
+          ) : (
+            <rect
+              x={-w / 2}
+              y={-h / 2}
+              width={w}
+              height={h}
+              rx={shape2d === 'rounded' ? Math.min(w, h) * 0.2 : 3}
+              fill={customFill}
+              fillOpacity={customFillOpacity}
+              stroke={stroke}
+              strokeWidth={isSel ? 2 : 1.5}
+            />
+          )}
+
+          {/* Top-down sub-part projection (including custom drawn polygons) */}
+          {sortedParts.map((part) => {
+            const pw = Math.max(2, part.rw * w);
+            const pd = Math.max(2, part.rd * h);
+            const px = part.rx * w;
+            const pz = part.rz * h;
+            const partFill = isBlueprint
+              ? 'rgba(147, 197, 253, 0.2)'
+              : part.color ?? f.color;
+            const partOpacity =
+              shape2d === 'custom'
+                ? isBlueprint
+                  ? 0.9
+                  : darkMode
+                  ? 0.78
+                  : 0.92
+                : isBlueprint
+                ? 0.8
+                : darkMode
+                ? 0.62
+                : 0.72;
+
+            if (part.shape === 'polygon' && part.points && part.points.length >= 3) {
+              const ptsAttr = part.points
+                .map((pt) => `${((part.rx + pt.x) * w).toFixed(1)},${((part.rz + pt.z) * h).toFixed(1)}`)
+                .join(' ');
+              return (
+                <polygon
+                  key={part.id}
+                  points={ptsAttr}
+                  fill={partFill}
+                  fillOpacity={partOpacity}
+                  stroke={isSel ? '#2563EB' : stroke}
+                  strokeOpacity={shape2d === 'custom' ? 0.95 : 0.6}
+                  strokeWidth={shape2d === 'custom' ? (isSel ? 2 : 1.4) : 1}
+                  strokeLinejoin="round"
+                />
+              );
+            }
+
+            if (part.shape === 'cylinder' || part.shape === 'sphere') {
+              return (
+                <ellipse
+                  key={part.id}
+                  cx={px}
+                  cy={pz}
+                  rx={pw / 2}
+                  ry={pd / 2}
+                  fill={partFill}
+                  fillOpacity={partOpacity}
+                  stroke={isSel && shape2d === 'custom' ? '#2563EB' : stroke}
+                  strokeOpacity={shape2d === 'custom' ? 0.9 : 0.55}
+                  strokeWidth={shape2d === 'custom' ? 1.3 : 0.9}
+                />
+              );
+            }
+            return (
+              <rect
+                key={part.id}
+                x={px - pw / 2}
+                y={pz - pd / 2}
+                width={pw}
+                height={pd}
+                rx={1.5}
+                fill={partFill}
+                fillOpacity={partOpacity}
+                stroke={isSel && shape2d === 'custom' ? '#2563EB' : stroke}
+                strokeOpacity={shape2d === 'custom' ? 0.9 : 0.55}
+                strokeWidth={shape2d === 'custom' ? 1.3 : 0.9}
+              />
+            );
+          })}
+
+          {w > 28 && h > 16 && (
+            <text
+              textAnchor="middle"
+              dominantBaseline="middle"
+              fill={isBlueprint ? '#EFF6FF' : darkMode ? '#F1F5F9' : '#0F172A'}
+              fontSize={Math.min(10, Math.max(7.5, Math.min(w, h) * 0.22))}
+              fontWeight={600}
+              style={{ pointerEvents: 'none' }}
+            >
+              {f.label}
+            </text>
+          )}
+        </g>
+      );
+    }
 
     if (f.type === 'plant') {
       const r = Math.min(w, h) / 2;
@@ -1241,6 +1426,70 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           data-canvas-content="true"
           transform={`translate(${viewport.x}, ${viewport.y}) scale(${viewport.zoom})`}
         >
+          {/* 0. Optional Multi-Level Ghost Reference Underlay (Level Directly Below) */}
+          {underlayLevel && (
+            <g
+              data-export-ignore="true"
+              style={{ pointerEvents: 'none' }}
+              opacity={darkMode ? 0.36 : 0.32}
+            >
+              {underlayLevel.rooms.map((r) => (
+                <polygon
+                  key={`ul_r_${r.id}`}
+                  points={r.polygon.map((p) => `${p.x * ppm},${p.y * ppm}`).join(' ')}
+                  fill={isBlueprint ? 'rgba(56,189,248,0.06)' : 'rgba(13,148,136,0.06)'}
+                  stroke="none"
+                />
+              ))}
+              {underlayLevel.walls.map((w) => (
+                <line
+                  key={`ul_w_${w.id}`}
+                  x1={w.x1 * ppm}
+                  y1={w.y1 * ppm}
+                  x2={w.x2 * ppm}
+                  y2={w.y2 * ppm}
+                  stroke={isBlueprint ? '#38BDF8' : darkMode ? '#5EEAD4' : '#0F766E'}
+                  strokeWidth={Math.max(4, w.thickness * ppm)}
+                  strokeDasharray="8 5"
+                  strokeLinecap="square"
+                />
+              ))}
+              {underlayLevel.furniture
+                .filter(
+                  (f) =>
+                    f.type === 'stairs' ||
+                    f.type === 'spiral-stairs' ||
+                    f.type === 'elevator'
+                )
+                .map((f) => (
+                  <g
+                    key={`ul_f_${f.id}`}
+                    transform={`translate(${f.x * ppm}, ${f.y * ppm}) rotate(${f.rotation})`}
+                  >
+                    <rect
+                      x={(-f.width * ppm) / 2}
+                      y={(-f.depth * ppm) / 2}
+                      width={f.width * ppm}
+                      height={f.depth * ppm}
+                      fill="rgba(13,148,136,0.12)"
+                      stroke="#0D9488"
+                      strokeWidth={1.6}
+                      strokeDasharray="5 3"
+                    />
+                    <text
+                      textAnchor="middle"
+                      dominantBaseline="middle"
+                      fontSize={9}
+                      fontWeight={600}
+                      fill={darkMode ? '#99F6E4' : '#0F766E'}
+                    >
+                      {f.label} ({underlayLevel.name})
+                    </text>
+                  </g>
+                ))}
+            </g>
+          )}
+
           {/* 1. Auto-Detected & Named Rooms */}
           {fp.showRooms &&
             fp.rooms.map((room) => {
@@ -1595,25 +1844,43 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                   <g>
                     <rect
                       x={-halfW}
-                      y={-4}
+                      y={-4.5}
                       width={halfW * 2}
-                      height={8}
+                      height={9}
                       fill={isBlueprint ? '#0C4A6E' : '#E0F2FE'}
-                      stroke={isSel ? '#2563EB' : '#0284C7'}
-                      strokeWidth={1.5}
+                      stroke={isSel ? '#2563EB' : op.color && op.color !== '#F8FAFC' ? op.color : '#0284C7'}
+                      strokeWidth={1.6}
                     />
                     <line x1={-halfW} y1={0} x2={halfW} y2={0} stroke="#0284C7" strokeWidth={1} />
+                    {(() => {
+                      const cols = Math.max(1, Math.min(6, op.mullionsX ?? (op.width > 1.2 ? 2 : 1)));
+                      if (cols <= 1) return null;
+                      return Array.from({ length: cols - 1 }, (_, i) => {
+                        const mx = -halfW + ((halfW * 2) * (i + 1)) / cols;
+                        return (
+                          <line
+                            key={i}
+                            x1={mx}
+                            y1={-4.5}
+                            x2={mx}
+                            y2={4.5}
+                            stroke={isSel ? '#2563EB' : op.color && op.color !== '#F8FAFC' ? op.color : '#0284C7'}
+                            strokeWidth={1.5}
+                          />
+                        );
+                      });
+                    })()}
                   </g>
                 ) : op.kind === 'sliding-door' ? (
                   <g>
-                    <line x1={-halfW} y1={-3} x2={4} y2={-3} stroke={isSel ? '#2563EB' : '#0F766E'} strokeWidth={2.5} />
+                    <line x1={-halfW} y1={-3} x2={4} y2={-3} stroke={isSel ? '#2563EB' : op.color ?? '#0F766E'} strokeWidth={2.5} />
                     <line x1={-4} y1={3} x2={halfW} y2={3} stroke={isSel ? '#2563EB' : '#0284C7'} strokeWidth={2.5} />
                     <line x1={-halfW} y1={-5} x2={-halfW} y2={5} stroke={isSel ? '#2563EB' : '#475569'} strokeWidth={1.5} />
                     <line x1={halfW} y1={-5} x2={halfW} y2={5} stroke={isSel ? '#2563EB' : '#475569'} strokeWidth={1.5} />
                   </g>
                 ) : op.kind === 'double-door' ? (
                   <g>
-                    <line x1={-halfW} y1={0} x2={-halfW} y2={swingDir * halfW} stroke={isSel ? '#2563EB' : '#0284C7'} strokeWidth={2} />
+                    <line x1={-halfW} y1={0} x2={-halfW} y2={swingDir * halfW} stroke={isSel ? '#2563EB' : op.color ?? '#0284C7'} strokeWidth={2.2} />
                     <path
                       d={`M ${-halfW} ${swingDir * halfW} A ${halfW} ${halfW} 0 0 ${swingDir > 0 ? 0 : 1} 0 0`}
                       fill="none"
@@ -1621,7 +1888,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                       strokeWidth={1.2}
                       strokeDasharray="3 2"
                     />
-                    <line x1={halfW} y1={0} x2={halfW} y2={swingDir * halfW} stroke={isSel ? '#2563EB' : '#0284C7'} strokeWidth={2} />
+                    <line x1={halfW} y1={0} x2={halfW} y2={swingDir * halfW} stroke={isSel ? '#2563EB' : op.color ?? '#0284C7'} strokeWidth={2.2} />
                     <path
                       d={`M ${halfW} ${swingDir * halfW} A ${halfW} ${halfW} 0 0 ${swingDir > 0 ? 1 : 0} 0 0`}
                       fill="none"
@@ -1637,8 +1904,8 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                       y1={0}
                       x2={op.swing === 'left' ? -halfW : halfW}
                       y2={swingDir * halfW * 2}
-                      stroke={isSel ? '#2563EB' : '#2563EB'}
-                      strokeWidth={2}
+                      stroke={isSel ? '#2563EB' : op.color ?? '#2563EB'}
+                      strokeWidth={2.2}
                     />
                     <path
                       d={
@@ -1652,6 +1919,20 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                       strokeDasharray="3 2"
                     />
                   </g>
+                )}
+
+                {op.label && isSel && (
+                  <text
+                    x={0}
+                    y={-wallThickPx / 2 - 6}
+                    textAnchor="middle"
+                    fill={isBlueprint ? '#93C5FD' : darkMode ? '#E2E8F0' : '#0F172A'}
+                    fontSize={9}
+                    fontWeight={600}
+                    style={{ pointerEvents: 'none' }}
+                  >
+                    {op.label}
+                  </text>
                 )}
               </g>
             );

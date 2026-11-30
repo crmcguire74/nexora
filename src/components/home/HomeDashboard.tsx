@@ -8,6 +8,7 @@ import {
   FolderOpen,
   HardDriveDownload,
   Moon,
+  Pencil,
   Plus,
   Search,
   Star,
@@ -19,6 +20,7 @@ import {
   CustomComponent,
   DiagramDocument,
   DiagramType,
+  FloorComponentTemplate,
   LocalProfile,
 } from '../../types/diagram';
 import {
@@ -28,7 +30,9 @@ import {
   NEXORA_MODULES,
   NexoraModuleId,
 } from '../../engine/libraries';
-import { BUILTIN_TEMPLATES } from '../../engine/templates';
+import { floorComponentToLibraryItem } from '../../engine/customFloorComponents';
+import { formatLength } from '../../engine/geometry';
+import { BUILTIN_TEMPLATES, makeId } from '../../engine/templates';
 import {
   DiagramTypeIllustration,
   NexoraBrandLogo,
@@ -36,6 +40,8 @@ import {
 } from '../icons/ShapeIcons';
 import { NexoraHamburgerMenu } from '../navigation/NexoraHamburgerMenu';
 import { NewDesignModal } from '../modals/NewDesignModal';
+import { CustomFloorComponentModal } from '../modals/CustomFloorComponentModal';
+import { LibraryItem3DThumb } from '../editor/Asset3DPreview';
 import { Tooltip } from '../ui/Tooltip';
 import { importFromMermaid, importFromNativeJson } from '../../engine/exportImport';
 import {
@@ -65,6 +71,7 @@ interface HomeDashboardProps {
   onDuplicateDiagram: (doc: DiagramDocument) => void;
   onDeleteDiagram: (id: string) => void;
   onToggleStarDiagram: (id: string) => void;
+  onSaveCustomComponent: (comp: CustomComponent) => void;
   onDeleteCustomComponent: (id: string) => void;
   onDeleteCustomTemplate: (id: string) => void;
   onOpenWorkspaceSettings: () => void;
@@ -98,6 +105,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onDuplicateDiagram,
   onDeleteDiagram,
   onToggleStarDiagram,
+  onSaveCustomComponent,
   onDeleteCustomComponent,
   onDeleteCustomTemplate,
   onOpenWorkspaceSettings,
@@ -116,6 +124,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalTab, setNewModalTab] = useState<'blank' | 'templates'>('blank');
   const [recentExpanded, setRecentExpanded] = useState(false);
+  const [floorBuilderModal, setFloorBuilderModal] = useState<{
+    mode: 'create' | 'edit-component';
+    initialTemplate?: FloorComponentTemplate;
+    existingComponentId?: string;
+  } | null>(null);
 
   const folders = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -938,13 +951,23 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         {/* Component Library View */}
         {section === 'components' && (
           <section className="space-y-6">
-            <div className="space-y-1">
-              <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-                Reusable Component Library
-              </h1>
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                Select any element inside an editor and click "Save as Component" on the floating toolbar to store reusable symbols here.
-              </p>
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div className="space-y-1">
+                <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  Reusable Component Library
+                </h1>
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  Create custom 2D &amp; 3D floorplan furniture, dressers, windows, and doors — or save any element from an editor for instant reuse.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFloorBuilderModal({ mode: 'create' })}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold shadow-xs transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Create Floor Plan Component</span>
+              </button>
             </div>
 
             {customComponents.length === 0 ? (
@@ -953,41 +976,85 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   No custom components saved yet
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                  Built-in libraries for Flowcharts, Cloud Architecture, Sequence Participants, Floor Plan Furniture, Networks, and ERDs are always available in the editor sidebar.
+                  Design custom-sized windows, doors, dressers, tables, or fixtures with synchronized 2D/3D models, textures, and colors — they will be available across all your floorplans.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => onCreateBlank('architecture')}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-medium hover:bg-teal-600 transition-colors"
-                >
-                  Open Nexora Architect
-                </button>
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setFloorBuilderModal({ mode: 'create' })}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-600 transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Create Floor Plan Component</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCreateBlank('floorplan')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    Open Nexora Space
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {customComponents.map((comp) => (
-                  <div
-                    key={comp.id}
-                    className="p-4 rounded-xl bg-white dark:bg-[#0D1422] border border-slate-300/80 dark:border-slate-800/90 shadow-[0_2px_6px_rgba(15,23,42,0.05)] flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {comp.name}
+                {customComponents.map((comp) => {
+                  const tpl = comp.floorTemplate;
+                  const libItem = tpl ? floorComponentToLibraryItem(comp) : null;
+                  return (
+                    <div
+                      key={comp.id}
+                      className="p-4 rounded-xl bg-white dark:bg-[#0D1422] border border-slate-300/80 dark:border-slate-800/90 shadow-[0_2px_6px_rgba(15,23,42,0.05)] flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        {libItem && (
+                          <div className="w-12 h-12 rounded-lg bg-slate-50 dark:bg-[#080D16] border border-slate-200/80 dark:border-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
+                            <LibraryItem3DThumb item={libItem} className="w-11 h-11" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {comp.name}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                            {tpl
+                              ? `${tpl.category} · ${formatLength(tpl.width, 'ft-in')} × ${formatLength(
+                                  tpl.kind === 'opening' ? tpl.height : tpl.depth,
+                                  'ft-in'
+                                )}`
+                              : `${DIAGRAM_TYPE_MAP[comp.diagramType].name} · ${comp.objectTemplate?.type ?? 'component'}`}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {DIAGRAM_TYPE_MAP[comp.diagramType].name} · {comp.objectTemplate.type}
+                      <div className="flex items-center gap-1 shrink-0">
+                        {tpl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFloorBuilderModal({
+                                mode: 'edit-component',
+                                initialTemplate: tpl,
+                                existingComponentId: comp.id,
+                              })
+                            }
+                            className="p-1.5 rounded-md text-slate-500 hover:text-teal-600 dark:hover:text-teal-400"
+                            title="Edit 2D/3D component"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onDeleteCustomComponent(comp.id)}
+                          className="p-1.5 rounded-md text-slate-400 hover:text-red-600"
+                          title="Delete component"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteCustomComponent(comp.id)}
-                      className="p-1.5 rounded-md text-slate-400 hover:text-red-600"
-                      title="Delete component"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1003,6 +1070,33 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         onUseTemplate={onUseTemplate}
         onDeleteCustomTemplate={onDeleteCustomTemplate}
       />
+
+      {floorBuilderModal && (
+        <CustomFloorComponentModal
+          mode={floorBuilderModal.mode}
+          initialTemplate={floorBuilderModal.initialTemplate}
+          existingComponentId={floorBuilderModal.existingComponentId}
+          unit="ft-in"
+          darkMode={darkMode}
+          canPlaceOnPlan={false}
+          onClose={() => setFloorBuilderModal(null)}
+          onSaveComponent={(tpl, existingId) => {
+            const cleanName = tpl.label.trim() || 'Custom Component';
+            onSaveCustomComponent({
+              id: existingId ?? makeId('comp'),
+              name: cleanName,
+              diagramType: 'floorplan',
+              floorTemplate: { ...tpl, label: cleanName },
+              createdAt: new Date().toISOString(),
+            });
+            showNotice(
+              existingId
+                ? `Updated custom component "${cleanName}"`
+                : `Saved "${cleanName}" to Reusable Components`
+            );
+          }}
+        />
+      )}
     </div>
   );
 };

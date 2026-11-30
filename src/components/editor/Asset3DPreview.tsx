@@ -1,10 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Rotate3d } from 'lucide-react';
-import { FloorFurniture } from '../../types/diagram';
+import {
+  FloorComponentTemplate,
+  FloorFurniture,
+  FloorOpening,
+} from '../../types/diagram';
 import { LibraryItem } from '../../engine/libraries';
 import {
   buildFloorAsset3D,
+  buildFloorOpeningPreview3D,
   disposeObject3D,
   renderLibraryItem3DThumbnail,
 } from '../../engine/floor3dAssets';
@@ -17,6 +22,13 @@ export const LibraryItem3DThumb: React.FC<{
   className?: string;
 }> = ({ item, className = 'w-9 h-9' }) => {
   const [src, setSrc] = useState<string>('');
+  const signature = useMemo(
+    () =>
+      item.customFloorTemplate
+        ? JSON.stringify(item.customFloorTemplate)
+        : item.id,
+    [item]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -29,7 +41,7 @@ export const LibraryItem3DThumb: React.FC<{
       cancelled = true;
       window.cancelAnimationFrame(id);
     };
-  }, [item]);
+  }, [item, signature]);
 
   if (!src) {
     return (
@@ -50,16 +62,29 @@ export const LibraryItem3DThumb: React.FC<{
   );
 };
 
-/**
- * Interactive rotatable 3D asset stage inside the Right Properties Inspector.
- * Updates live as the user applies colors, textures, or resizes dimensions.
- */
-export const InteractiveAsset3DPreview: React.FC<{
-  furniture: FloorFurniture;
+interface InteractiveStageProps {
   darkMode: boolean;
-}> = ({ furniture, darkMode }) => {
+  height?: number;
+  buildModel: () => THREE.Group;
+  modelSignature: string;
+  initialYaw?: number;
+  initialPitch?: number;
+}
+
+/**
+ * Shared rotatable 3D turntable stage used in both the Properties Inspector
+ * and the Custom Floor Plan Component Studio modal.
+ */
+const InteractiveTurntable3DStage: React.FC<InteractiveStageProps> = ({
+  darkMode,
+  height = 148,
+  buildModel,
+  modelSignature,
+  initialYaw = 0.72,
+  initialPitch = 0.44,
+}) => {
   const mountRef = useRef<HTMLDivElement>(null);
-  const angleRef = useRef({ yaw: 0.72, pitch: 0.44 });
+  const angleRef = useRef({ yaw: initialYaw, pitch: initialPitch });
   const dragRef = useRef<{ active: boolean; x: number; y: number }>({
     active: false,
     x: 0,
@@ -76,13 +101,11 @@ export const InteractiveAsset3DPreview: React.FC<{
     renderNow: () => void;
   } | null>(null);
 
-  // Initialize tiny WebGL viewport once
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    const width = container.clientWidth || 240;
-    const height = 148;
+    const width = container.clientWidth || 260;
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -107,8 +130,7 @@ export const InteractiveAsset3DPreview: React.FC<{
     fill.position.set(-4, 3, -4);
     scene.add(fill);
 
-    // Subtle circular studio pedestal disc
-    const discGeo = new THREE.CylinderGeometry(1.1, 1.15, 0.03, 32);
+    const discGeo = new THREE.CylinderGeometry(1.35, 1.4, 0.03, 36);
     const discMat = new THREE.MeshStandardMaterial({
       color: darkMode ? '#1E293B' : '#E2E8F0',
       roughness: 0.7,
@@ -144,14 +166,25 @@ export const InteractiveAsset3DPreview: React.FC<{
     };
     sceneRef.current = ctxObj;
 
+    const resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry || !sceneRef.current) return;
+      const w = Math.max(120, Math.round(entry.contentRect.width));
+      sceneRef.current.renderer.setSize(w, height);
+      sceneRef.current.camera.aspect = w / height;
+      sceneRef.current.camera.updateProjectionMatrix();
+      sceneRef.current.renderNow();
+    });
+    resizeObserver.observe(container);
+
     return () => {
+      resizeObserver.disconnect();
       disposeObject3D(scene);
       renderer.dispose();
       sceneRef.current = null;
     };
-  }, [darkMode]);
+  }, [darkMode, height]);
 
-  // Rebuild asset mesh whenever dimensions/color/texture/type change
   useEffect(() => {
     const ctx = sceneRef.current;
     if (!ctx) return;
@@ -162,10 +195,7 @@ export const InteractiveAsset3DPreview: React.FC<{
       disposeObject3D(ch);
     }
 
-    const model = buildFloorAsset3D(
-      { ...furniture, x: 0, y: 0, rotation: 0, elevation: 0 },
-      { isSoftwareGl: true }
-    );
+    const model = buildModel();
     ctx.holder.add(model);
 
     const box = new THREE.Box3().setFromObject(model);
@@ -174,20 +204,13 @@ export const InteractiveAsset3DPreview: React.FC<{
     box.getSize(size);
     box.getCenter(center);
 
-    // Center horizontally on pedestal
     model.position.set(-center.x, -box.min.y, -center.z);
     const maxDim = Math.max(size.x, size.y, size.z, 0.7);
     ctx.dist = maxDim * 2.15;
     ctx.centerY = size.y * 0.48;
     ctx.renderNow();
-  }, [
-    furniture.type,
-    furniture.width,
-    furniture.depth,
-    furniture.height,
-    furniture.color,
-    furniture.texture,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelSignature, darkMode, height]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     dragRef.current = { active: true, x: e.clientX, y: e.clientY };
@@ -201,7 +224,10 @@ export const InteractiveAsset3DPreview: React.FC<{
     dragRef.current.x = e.clientX;
     dragRef.current.y = e.clientY;
     angleRef.current.yaw -= dx * 0.012;
-    angleRef.current.pitch = Math.max(0.12, Math.min(1.25, angleRef.current.pitch + dy * 0.01));
+    angleRef.current.pitch = Math.max(
+      0.08,
+      Math.min(1.3, angleRef.current.pitch + dy * 0.01)
+    );
     sceneRef.current.renderNow();
   };
 
@@ -220,13 +246,101 @@ export const InteractiveAsset3DPreview: React.FC<{
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
-        className="w-full h-[148px] cursor-grab active:cursor-grabbing select-none"
-        title="Drag to rotate 3D asset preview"
+        style={{ height }}
+        className="w-full cursor-grab active:cursor-grabbing select-none"
+        title="Drag to rotate 3D preview"
       />
-      <div className="absolute bottom-1.5 right-2 pointer-events-none flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/85 dark:bg-[#0D1422]/85 text-[10px] font-medium text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700/70">
+      <div className="absolute bottom-1.5 right-2 pointer-events-none flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/90 dark:bg-[#0D1422]/90 text-[10px] font-medium text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700/70">
         <Rotate3d className="w-3 h-3 text-teal-600 dark:text-teal-400" />
         <span>Drag 3D</span>
       </div>
     </div>
+  );
+};
+
+/**
+ * Interactive rotatable 3D asset stage inside the Right Properties Inspector.
+ * Updates live as the user applies colors, textures, custom parts, or resizes dimensions.
+ */
+export const InteractiveAsset3DPreview: React.FC<{
+  furniture: FloorFurniture;
+  darkMode: boolean;
+  height?: number;
+}> = ({ furniture, darkMode, height = 148 }) => {
+  const signature = useMemo(
+    () =>
+      JSON.stringify([
+        furniture.type,
+        furniture.width,
+        furniture.depth,
+        furniture.height,
+        furniture.color,
+        furniture.texture,
+        furniture.customShape2d,
+        furniture.customParts,
+      ]),
+    [
+      furniture.type,
+      furniture.width,
+      furniture.depth,
+      furniture.height,
+      furniture.color,
+      furniture.texture,
+      furniture.customShape2d,
+      furniture.customParts,
+    ]
+  );
+
+  return (
+    <InteractiveTurntable3DStage
+      darkMode={darkMode}
+      height={height}
+      modelSignature={signature}
+      buildModel={() =>
+        buildFloorAsset3D(
+          { ...furniture, x: 0, y: 0, rotation: 0, elevation: 0 },
+          { isSoftwareGl: true }
+        )
+      }
+    />
+  );
+};
+
+/**
+ * Interactive rotatable 3D wall-cutaway preview for doors and windows (both placed and templates).
+ */
+export const InteractiveOpening3DPreview: React.FC<{
+  opening: FloorOpening | FloorComponentTemplate;
+  darkMode: boolean;
+  height?: number;
+}> = ({ opening, darkMode, height = 148 }) => {
+  const signature = useMemo(
+    () =>
+      JSON.stringify([
+        'openingKind' in opening ? opening.openingKind : opening.kind,
+        opening.width,
+        opening.height,
+        opening.sillHeight,
+        opening.swing,
+        opening.swingInward,
+        opening.color,
+        opening.texture,
+        opening.mullionsX,
+        opening.mullionsY,
+      ]),
+    [opening]
+  );
+
+  return (
+    <InteractiveTurntable3DStage
+      darkMode={darkMode}
+      height={height}
+      initialYaw={0.46}
+      initialPitch={0.28}
+      modelSignature={signature}
+      buildModel={() =>
+        buildFloorOpeningPreview3D(opening, { isSoftwareGl: true })
+      }
+    />
   );
 };

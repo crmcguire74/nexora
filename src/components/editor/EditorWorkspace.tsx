@@ -3,10 +3,14 @@ import {
   ArrowLeft,
   BookmarkPlus,
   Box,
+  Building2,
   CheckCircle2,
+  ChevronDown,
   Command,
+  Copy,
   Database,
   Download,
+  Eye,
   Grid,
   Hand,
   HardDriveDownload,
@@ -22,10 +26,12 @@ import {
   PanelRight,
   PenTool,
   Play,
+  Plus,
   Redo2,
   RotateCcw,
   Ruler,
   Save,
+  ScanLine,
   Sparkles,
   Sun,
   Trash2,
@@ -40,6 +46,7 @@ import {
   DiagramSnapshot,
   DiagramThemeId,
   DiagramType,
+  FloorComponentTemplate,
   FloorRoom,
   FragmentKind,
   LocalProfile,
@@ -55,8 +62,28 @@ import {
   LibraryItem,
   NEXORA_MODULE_MAP,
 } from '../../engine/libraries';
+import {
+  createFloorFurnitureFromTemplate,
+  createFloorOpeningFromTemplate,
+  furnitureToFloorTemplate,
+  openingToFloorTemplate,
+} from '../../engine/customFloorComponents';
+import {
+  addFloorLevel,
+  applyScannedFloorPlan,
+  deleteFloorLevel,
+  ensureFloorLevels,
+  getUnderlayLevel,
+  ScannedFloorPlanPayload,
+  switchFloorLevel,
+  syncActiveLevelToLevels,
+} from '../../engine/floorLevels';
 import { applyAutoLayout, LayoutDirection } from '../../engine/layout';
-import { detectRoomsFromWalls, isUSUnit } from '../../engine/geometry';
+import {
+  clampOpeningRatioForWall,
+  detectRoomsFromWalls,
+  isUSUnit,
+} from '../../engine/geometry';
 import { makeId } from '../../engine/templates';
 import { getDefaultAsset3DMetrics } from '../../engine/floor3dAssets';
 import {
@@ -71,6 +98,8 @@ import {
 } from '../icons/ShapeIcons';
 import { NexoraHamburgerMenu } from '../navigation/NexoraHamburgerMenu';
 import { NewDesignModal } from '../modals/NewDesignModal';
+import { CustomFloorComponentModal } from '../modals/CustomFloorComponentModal';
+import { FloorPlanScanModal } from '../modals/FloorPlanScanModal';
 import { StandardCanvas } from '../canvas/StandardCanvas';
 import { SequenceCanvas } from '../canvas/SequenceCanvas';
 import { FloorPlanCanvas, FloorSelectionItem } from '../canvas/FloorPlanCanvas';
@@ -151,7 +180,11 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
   onBackHome,
   onDiscardAndBackHome,
 }) => {
-  const [doc, setDoc] = useState<DiagramDocument>(initialDoc);
+  const [doc, setDoc] = useState<DiagramDocument>(() =>
+    initialDoc.type === 'floorplan' && initialDoc.floorplan
+      ? { ...initialDoc, floorplan: ensureFloorLevels(initialDoc.floorplan) }
+      : initialDoc
+  );
   const [historyPast, setHistoryPast] = useState<DiagramDocument[]>([]);
   const [historyFuture, setHistoryFuture] = useState<DiagramDocument[]>([]);
   const [saveState, setSaveState] = useState<'Saved' | 'Saving...'>('Saved');
@@ -212,6 +245,14 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
   const [keepInIndexedDbAfterDownload, setKeepInIndexedDbAfterDownload] = useState(false);
   const [leavingBusy, setLeavingBusy] = useState(false);
+  const [customFloorModal, setCustomFloorModal] = useState<{
+    mode: 'create' | 'edit-component' | 'edit-placed';
+    initialTemplate?: FloorComponentTemplate;
+    existingComponentId?: string;
+    placedTarget?: { kind: 'furniture' | 'opening'; id: string };
+  } | null>(null);
+  const [floorScanModalOpen, setFloorScanModalOpen] = useState(false);
+  const [addLevelMenuOpen, setAddLevelMenuOpen] = useState(false);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -227,7 +268,11 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
 
   // Reset editor when switching diagram ID or opening a new desktop file
   useEffect(() => {
-    setDoc(initialDoc);
+    setDoc(
+      initialDoc.type === 'floorplan' && initialDoc.floorplan
+        ? { ...initialDoc, floorplan: ensureFloorLevels(initialDoc.floorplan) }
+        : initialDoc
+    );
     setFileHandle(initialFileHandle ?? null);
     setLinkedFileName(initialFileName ?? null);
     setHasUndownloadedChanges(false);
@@ -256,14 +301,18 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
     [onSaveDiagram]
   );
 
-  // Command-based history update
+  // Command-based history update (auto-syncs active floor level into fp.levels[])
   const updateDoc = useCallback(
     (next: DiagramDocument, recordHistory = true) => {
       if (recordHistory) {
         setHistoryPast((prev) => [...prev.slice(-49), docRef.current]);
         setHistoryFuture([]);
       }
-      const stamped = { ...next, updatedAt: new Date().toISOString() };
+      const normalizedNext =
+        next.type === 'floorplan' && next.floorplan
+          ? { ...next, floorplan: syncActiveLevelToLevels(next.floorplan) }
+          : next;
+      const stamped = { ...normalizedNext, updatedAt: new Date().toISOString() };
       setDoc(stamped);
       setHasUndownloadedChanges(true);
       scheduleSave(stamped);
@@ -698,6 +747,207 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
     }
   }, []);
 
+  // Insert a custom floorplan template (furniture or opening) onto the active plan
+  const insertFloorTemplateOnPlan = (
+    tpl: FloorComponentTemplate,
+    customComponentId?: string
+  ) => {
+    const curDoc = docRef.current;
+    if (curDoc.type !== 'floorplan' || !curDoc.floorplan) return;
+    const fp = curDoc.floorplan;
+
+    if (tpl.kind === 'opening') {
+      if (fp.walls.length === 0) {
+        showToast('Draw a wall first to place a window or door');
+        return;
+      }
+      const targetWall = fp.walls[0];
+      const clamped = clampOpeningRatioForWall(0.5, tpl.width, targetWall);
+      const newOp = createFloorOpeningFromTemplate(
+        tpl,
+        targetWall.id,
+        clamped,
+        customComponentId
+      );
+      updateDoc(
+        { ...curDoc, floorplan: { ...fp, openings: [...fp.openings, newOp] } },
+        true
+      );
+      setSelectedFloorItems([{ kind: 'opening', id: newOp.id }]);
+      showToast(`Placed custom ${tpl.label}`);
+      return;
+    }
+
+    const stagger = (fp.furniture.length % 5) * 0.45;
+    const furn = createFloorFurnitureFromTemplate(
+      tpl,
+      3.8 + stagger,
+      3.2 + stagger * 0.6,
+      customComponentId
+    );
+    updateDoc(
+      { ...curDoc, floorplan: { ...fp, furniture: [...fp.furniture, furn] } },
+      true
+    );
+    setSelectedFloorItems([{ kind: 'furniture', id: furn.id }]);
+    showToast(`Placed custom ${tpl.label}`);
+  };
+
+  const handleOpenFloorItemInBuilder = (target: {
+    kind: 'furniture' | 'opening';
+    id: string;
+  }) => {
+    const fp = docRef.current.floorplan;
+    if (!fp) return;
+    if (target.kind === 'furniture') {
+      const f = fp.furniture.find((item) => item.id === target.id);
+      if (!f) return;
+      setCustomFloorModal({
+        mode: 'edit-placed',
+        initialTemplate: furnitureToFloorTemplate(f),
+        placedTarget: target,
+      });
+    } else {
+      const op = fp.openings.find((item) => item.id === target.id);
+      if (!op) return;
+      setCustomFloorModal({
+        mode: 'edit-placed',
+        initialTemplate: openingToFloorTemplate(op),
+        placedTarget: target,
+      });
+    }
+  };
+
+  const handleQuickSaveFloorItemAsComponent = (target: {
+    kind: 'furniture' | 'opening';
+    id: string;
+  }) => {
+    const fp = docRef.current.floorplan;
+    if (!fp) return;
+    const tpl =
+      target.kind === 'furniture'
+        ? (() => {
+            const f = fp.furniture.find((item) => item.id === target.id);
+            return f ? furnitureToFloorTemplate(f) : null;
+          })()
+        : (() => {
+            const op = fp.openings.find((item) => item.id === target.id);
+            return op ? openingToFloorTemplate(op) : null;
+          })();
+    if (!tpl) return;
+    onSaveCustomComponent({
+      id: makeId('comp'),
+      name: tpl.label || 'Custom Floor Component',
+      diagramType: 'floorplan',
+      floorTemplate: tpl,
+      createdAt: new Date().toISOString(),
+    });
+    showToast(`Saved "${tpl.label}" to Reusable Components`);
+  };
+
+  const handleSaveFloorComponentFromStudio = (
+    tpl: FloorComponentTemplate,
+    existingId?: string,
+    placeImmediately?: boolean
+  ) => {
+    const compId = existingId ?? makeId('comp');
+    const cleanName = tpl.label.trim() || 'Custom Component';
+    const cleanTpl: FloorComponentTemplate = { ...tpl, label: cleanName };
+    onSaveCustomComponent({
+      id: compId,
+      name: cleanName,
+      diagramType: 'floorplan',
+      floorTemplate: cleanTpl,
+      createdAt: new Date().toISOString(),
+    });
+    if (placeImmediately) {
+      insertFloorTemplateOnPlan(cleanTpl, compId);
+    } else {
+      showToast(
+        existingId
+          ? `Updated custom component "${cleanName}"`
+          : `Saved "${cleanName}" to Reusable Components`
+      );
+    }
+  };
+
+  const handleApplyFloorTemplateToPlaced = (tpl: FloorComponentTemplate) => {
+    const target = customFloorModal?.placedTarget;
+    const curDoc = docRef.current;
+    if (!target || curDoc.type !== 'floorplan' || !curDoc.floorplan) return;
+    const fp = curDoc.floorplan;
+
+    if (target.kind === 'furniture') {
+      updateDoc(
+        {
+          ...curDoc,
+          floorplan: {
+            ...fp,
+            furniture: fp.furniture.map((f) =>
+              f.id === target.id
+                ? {
+                    ...f,
+                    label: tpl.label.trim() || f.label,
+                    width: tpl.width,
+                    depth: tpl.depth,
+                    height: tpl.height,
+                    elevation: tpl.elevation ?? 0,
+                    color: tpl.color,
+                    texture: tpl.texture,
+                    customShape2d: tpl.shape2d ?? 'rect',
+                    customParts: tpl.parts
+                      ? tpl.parts.map((p) => ({
+                          ...p,
+                          points: p.points ? p.points.map((pt) => ({ ...pt })) : undefined,
+                        }))
+                      : undefined,
+                  }
+                : f
+            ),
+          },
+        },
+        true
+      );
+      showToast(`Updated "${tpl.label}" in 2D & 3D`);
+    } else {
+      updateDoc(
+        {
+          ...curDoc,
+          floorplan: {
+            ...fp,
+            openings: fp.openings.map((op) => {
+              if (op.id !== target.id) return op;
+              const hostWall = fp.walls.find((w) => w.id === op.wallId);
+              const nextRatio = hostWall
+                ? clampOpeningRatioForWall(op.offsetRatio, tpl.width, hostWall)
+                : op.offsetRatio;
+              return {
+                ...op,
+                kind: tpl.openingKind ?? op.kind,
+                label: tpl.label.trim() || undefined,
+                width: tpl.width,
+                height: tpl.height,
+                sillHeight:
+                  (tpl.openingKind ?? op.kind) === 'window'
+                    ? tpl.sillHeight ?? 0.9
+                    : 0,
+                swing: tpl.swing ?? op.swing,
+                swingInward: tpl.swingInward ?? op.swingInward,
+                color: tpl.color,
+                texture: tpl.texture,
+                mullionsX: tpl.mullionsX,
+                mullionsY: tpl.mullionsY,
+                offsetRatio: nextRatio,
+              };
+            }),
+          },
+        },
+        true
+      );
+      showToast(`Updated "${tpl.label}" in 2D & 3D`);
+    }
+  };
+
   // Add item from Library click
   const handleClickAddLibraryItem = (item: LibraryItem) => {
     if (readOnly) return;
@@ -720,6 +970,10 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
     }
 
     if (doc.type === 'floorplan' && doc.floorplan) {
+      if (item.customFloorTemplate) {
+        insertFloorTemplateOnPlan(item.customFloorTemplate, item.customComponentId);
+        return;
+      }
       const fp = doc.floorplan;
       if (item.floorItemKind === 'wall') {
         setFloorTool('wall');
@@ -1465,6 +1719,270 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
         </div>
       )}
 
+      {/* Floor Plan Multi-Level Structure & Blueprint Scanner Bar */}
+      {!presentationMode && doc.type === 'floorplan' && doc.floorplan && (() => {
+        const normFp = ensureFloorLevels(doc.floorplan);
+        const levels = normFp.levels!;
+        const activeId = normFp.activeLevelId!;
+        const is3D = normFp.viewMode === '3d';
+        const scope = normFp.view3dScope ?? 'active';
+        const hasUnderlay = getUnderlayLevel(normFp) !== null;
+
+        const handleAddLvl = (
+          position: 'above' | 'below',
+          copyMode: 'exterior' | 'blank' | 'duplicate'
+        ) => {
+          setAddLevelMenuOpen(false);
+          const nextFp = addFloorLevel(doc.floorplan!, { position, copyMode });
+          updateDoc({ ...doc, floorplan: nextFp }, true);
+          setSelectedFloorItems([]);
+          showToast(`Added "${nextFp.floorName}"`);
+        };
+
+        return (
+          <div className="shrink-0 px-3 py-1.5 bg-white dark:bg-[#0B111C] border-b border-slate-200/90 dark:border-slate-800/90 flex items-center justify-between gap-2 z-25">
+            {/* Left: Level Switcher Tabs + Add Level Menu */}
+            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-1 shrink-0">
+                <Building2 className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                <span className="hidden sm:inline">Levels</span>
+              </span>
+
+              <div className="flex items-center gap-1 flex-wrap">
+                {levels.map((lvl) => {
+                  const isActive = lvl.id === activeId;
+                  return (
+                    <div
+                      key={lvl.id}
+                      className={`inline-flex items-center rounded-md border text-[11px] transition-colors ${
+                        isActive
+                          ? 'bg-teal-700 border-teal-700 text-white shadow-xs'
+                          : 'bg-slate-50 dark:bg-[#111928] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-teal-500/60'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!isActive) {
+                            updateDoc(
+                              { ...doc, floorplan: switchFloorLevel(doc.floorplan!, lvl.id) },
+                              false
+                            );
+                            setSelectedFloorItems([]);
+                          }
+                        }}
+                        className="px-2.5 py-1 font-semibold whitespace-nowrap flex items-center gap-1.5"
+                      >
+                        <span
+                          className={`text-[9px] font-mono px-1 rounded ${
+                            isActive
+                              ? 'bg-white/20 text-white'
+                              : 'bg-slate-200/80 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          L{lvl.order + 1}
+                        </span>
+                        <span>{lvl.name}</span>
+                      </button>
+                      {!readOnly && levels.length > 1 && isActive && (
+                        <Tooltip
+                          label={`Delete ${lvl.name}`}
+                          description="Remove this building story (undoable with ⌘Z)"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateDoc(
+                                { ...doc, floorplan: deleteFloorLevel(doc.floorplan!, lvl.id) },
+                                true
+                              );
+                              setSelectedFloorItems([]);
+                              showToast(`Removed "${lvl.name}"`);
+                            }}
+                            className="pr-1.5 pl-0.5 py-1 text-teal-200 hover:text-white"
+                            aria-label={`Delete ${lvl.name}`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {!readOnly && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setAddLevelMenuOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-dashed border-slate-300 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-teal-500 hover:text-teal-700 dark:hover:text-teal-300 transition-colors whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add Level</span>
+                    <ChevronDown className="w-3 h-3 opacity-70" />
+                  </button>
+
+                  {addLevelMenuOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-30"
+                        onMouseDown={() => setAddLevelMenuOpen(false)}
+                      />
+                      <div className="absolute left-0 top-full mt-1.5 w-64 rounded-xl bg-white dark:bg-[#0D1422] border border-slate-200 dark:border-slate-700 shadow-2xl py-1.5 z-40">
+                        <button
+                          type="button"
+                          onClick={() => handleAddLvl('above', 'exterior')}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-[#141F32] transition-colors"
+                        >
+                          <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                            Add Story Above (Copy Footprint)
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Copies exterior walls &amp; stairs so stories align
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAddLvl('above', 'blank')}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-[#141F32] transition-colors"
+                        >
+                          <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                            Add Blank Story Above
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Empty level with ghost underlay of floor below
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAddLvl('above', 'duplicate')}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-[#141F32] transition-colors flex items-start gap-2"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 mt-0.5 shrink-0" />
+                          <div>
+                            <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                              Duplicate Active Level Above
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              Clones all walls, rooms, doors &amp; furniture
+                            </div>
+                          </div>
+                        </button>
+                        <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                        <button
+                          type="button"
+                          onClick={() => handleAddLvl('below', 'exterior')}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-[#141F32] transition-colors"
+                        >
+                          <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                            Add Basement Below (Copy Footprint)
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Inserts foundation/lower level beneath Level 1
+                          </div>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Right: 2D Underlay Toggle, 3D Scope Toggle, and Upload & Scan Floor Plan */}
+            <div className="flex items-center gap-2 shrink-0">
+              {!is3D && hasUnderlay && (
+                <Tooltip
+                  label="Ghost Underlay (Floor Below)"
+                  description="Overlay dashed walls and stairs from the story below to align walls vertically"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDoc(
+                        {
+                          ...doc,
+                          floorplan: {
+                            ...doc.floorplan!,
+                            showLevelUnderlay: !normFp.showLevelUnderlay,
+                          },
+                        },
+                        false
+                      )
+                    }
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      normFp.showLevelUnderlay
+                        ? 'bg-teal-50 dark:bg-teal-950/60 border-teal-400 dark:border-teal-700 text-teal-800 dark:text-teal-300'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#141F32]'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span className="hidden md:inline">Underlay</span>
+                  </button>
+                </Tooltip>
+              )}
+
+              {is3D && levels.length > 1 && (
+                <div
+                  className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-[#070B12] border border-slate-200/80 dark:border-slate-800"
+                  role="group"
+                  aria-label="3D multi-level visibility scope"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDoc(
+                        { ...doc, floorplan: { ...doc.floorplan!, view3dScope: 'active' } },
+                        false
+                      )
+                    }
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      scope === 'active'
+                        ? 'bg-white dark:bg-[#141F32] text-teal-800 dark:text-teal-300 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    1 Level
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDoc(
+                        { ...doc, floorplan: { ...doc.floorplan!, view3dScope: 'all' } },
+                        false
+                      )
+                    }
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      scope === 'all'
+                        ? 'bg-teal-700 text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    All Levels ({levels.length})
+                  </button>
+                </div>
+              )}
+
+              {!readOnly && (
+                <Tooltip
+                  label="Upload & Scan Floor Plan"
+                  description="Upload a single-level or multi-level floor plan image or PDF to automatically convert into an editable design"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setFloorScanModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-700/80 text-teal-800 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <ScanLine className="w-3.5 h-3.5" />
+                    <span>Scan Floor Plan</span>
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Main Workspace Area */}
       <div className="flex-1 flex min-h-0 relative">
         {/* Left Library Panel */}
@@ -1487,6 +2005,11 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
             onEndDragItem={() => setDraggingLibraryItem(null)}
             onClickAddItem={handleClickAddLibraryItem}
             onAddCustomComponent={(comp) => {
+              if (comp.floorTemplate) {
+                insertFloorTemplateOnPlan(comp.floorTemplate, comp.id);
+                return;
+              }
+              if (!comp.objectTemplate) return;
               const created = {
                 ...comp.objectTemplate,
                 id: makeId('obj'),
@@ -1538,6 +2061,23 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
               setSelectedFragmentId(null);
             }}
             onSelectFloorItem={(it) => setSelectedFloorItems([it])}
+            onOpenCustomFloorBuilder={
+              doc.type === 'floorplan' && !readOnly
+                ? () => setCustomFloorModal({ mode: 'create' })
+                : undefined
+            }
+            onEditCustomFloorComponent={
+              doc.type === 'floorplan' && !readOnly
+                ? (comp) => {
+                    if (!comp.floorTemplate) return;
+                    setCustomFloorModal({
+                      mode: 'edit-component',
+                      initialTemplate: comp.floorTemplate,
+                      existingComponentId: comp.id,
+                    });
+                  }
+                : undefined
+            }
             selectedIds={selectedIds}
           />
         )}
@@ -1749,6 +2289,30 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
                   },
                   true
                 );
+              }}
+              onCustomizeFloorItem={() => {
+                if (
+                  singleFloorItem &&
+                  (singleFloorItem.kind === 'furniture' ||
+                    singleFloorItem.kind === 'opening')
+                ) {
+                  handleOpenFloorItemInBuilder({
+                    kind: singleFloorItem.kind,
+                    id: singleFloorItem.id,
+                  });
+                }
+              }}
+              onSaveFloorComponent={() => {
+                if (
+                  singleFloorItem &&
+                  (singleFloorItem.kind === 'furniture' ||
+                    singleFloorItem.kind === 'opening')
+                ) {
+                  handleQuickSaveFloorItemAsComponent({
+                    kind: singleFloorItem.kind,
+                    id: singleFloorItem.id,
+                  });
+                }
               }}
             />
           )}
@@ -2073,6 +2637,14 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
               }));
             }}
             onSaveAsTemplate={handlePromptSaveAsTemplate}
+            onEditFloorItemInBuilder={handleOpenFloorItemInBuilder}
+            onSaveFloorItemAsComponent={handleQuickSaveFloorItemAsComponent}
+            onOpenFloorScanModal={
+              doc.type === 'floorplan' && !readOnly
+                ? () => setFloorScanModalOpen(true)
+                : undefined
+            }
+            onClearFloorSelection={() => setSelectedFloorItems([])}
             readOnly={readOnly}
           />
         )}
@@ -2469,6 +3041,68 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Custom Floor Plan Component Studio Modal */}
+      {customFloorModal && doc.type === 'floorplan' && (
+        <CustomFloorComponentModal
+          mode={customFloorModal.mode}
+          initialTemplate={customFloorModal.initialTemplate}
+          existingComponentId={customFloorModal.existingComponentId}
+          unit={doc.floorplan?.unit ?? 'ft-in'}
+          darkMode={darkMode}
+          canPlaceOnPlan={!readOnly}
+          onClose={() => setCustomFloorModal(null)}
+          onSaveComponent={handleSaveFloorComponentFromStudio}
+          onApplyToPlaced={handleApplyFloorTemplateToPlaced}
+        />
+      )}
+
+      {/* Upload & Scan Floor Plan Modal (Single or Multi-Level) */}
+      {floorScanModalOpen && doc.type === 'floorplan' && doc.floorplan && (
+        <FloorPlanScanModal
+          unit={doc.floorplan.unit}
+          existingLevelCount={ensureFloorLevels(doc.floorplan).levels!.length}
+          defaultWallHeight={doc.floorplan.wallHeight ?? 2.75}
+          onClose={() => setFloorScanModalOpen(false)}
+          onApplyScanned={(
+            payload: ScannedFloorPlanPayload,
+            mode: 'replace' | 'append',
+            openIn3D: boolean
+          ) => {
+            const curDoc = docRef.current;
+            if (!curDoc.floorplan) return;
+            const nextFp = applyScannedFloorPlan(curDoc.floorplan, payload, mode);
+            const finalFp = openIn3D
+              ? {
+                  ...nextFp,
+                  viewMode: '3d' as const,
+                  view3dScope:
+                    (nextFp.levels?.length ?? 1) > 1
+                      ? ('all' as const)
+                      : ('active' as const),
+                }
+              : nextFp;
+            const shouldAdoptTitle =
+              mode === 'replace' &&
+              payload.title?.trim() &&
+              (!curDoc.title ||
+                /^untitled|new floor plan|blank/i.test(curDoc.title.trim()));
+            updateDoc(
+              {
+                ...curDoc,
+                title: shouldAdoptTitle ? payload.title!.trim().slice(0, 64) : curDoc.title,
+                floorplan: finalFp,
+              },
+              true
+            );
+            setSelectedFloorItems([]);
+            const lvlCount = finalFp.levels?.length ?? 1;
+            showToast(
+              `Imported ${lvlCount} ${lvlCount === 1 ? 'level' : 'levels'} from scanned floor plan`
+            );
+          }}
+        />
       )}
     </div>
   );
